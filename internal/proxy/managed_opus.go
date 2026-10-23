@@ -190,25 +190,18 @@ func seedOpusBuckets(keys []clientKey, accountID string, available int64, accoun
 		if share <= 0 {
 			continue
 		}
-		if accountCount > 1 && keys[index].PolicyVersion < 2 && keyAccountID(keys[index]) == poolAccountID {
+		balance := min(opusCapacity(keys, keys[index], accountID), int64(math.Floor(float64(available)*share+0.0001)))
+		if seedLegacyOpusBucket(keys, index, accountID, balance, available, accountCount) {
 			continue
 		}
 		bucket := bucketFor(&keys[index], accountID)
 		if bucket.Seeded {
 			continue
 		}
-		balance := min(opusCapacity(keys, keys[index], accountID), int64(math.Floor(float64(available)*share+0.0001)))
-		if keys[index].PolicyVersion < 2 {
-			legacyRemaining := max(0, opusEffectiveLimit(keys[index])-keys[index].OpusUsed) * opusUnit
-			balance = min(balance, legacyRemaining)
-		}
 		balance = min(balance, max(0, available-opusAllocated(keys, accountID)))
 		bucket.Balance = balance
 		bucket.Seeded = true
 		keys[index].OpusBuckets[accountID] = bucket
-		if keys[index].PolicyVersion < 2 {
-			keys[index].PolicyVersion = 2
-		}
 	}
 }
 
@@ -219,55 +212,7 @@ func rebalanceOpusBuckets(keys []clientKey, states map[string]opusAccountState, 
 			count++
 		}
 	}
-	if count > 1 {
-		allReady := true
-		for _, account := range accounts {
-			if !account.Disabled && states[account.ID].ConfirmedAt.IsZero() {
-				allReady = false
-				break
-			}
-		}
-		if allReady {
-			for index := range keys {
-				key := &keys[index]
-				if key.PolicyVersion >= 2 || keyAccountID(*key) != poolAccountID || !key.AllowOpus || opusMode(*key) != "percent" {
-					continue
-				}
-				weights := make(map[string]int64)
-				var totalWeight int64
-				for _, account := range accounts {
-					if account.Disabled {
-						continue
-					}
-					state := states[account.ID]
-					weight := min(opusCapacity(keys, *key, account.ID), int64(math.Floor(float64(state.Projected)*opusShare(keys, *key, account.ID)+0.0001)))
-					weights[account.ID] = weight
-					totalWeight += weight
-				}
-				if totalWeight == 0 {
-					continue
-				}
-				budget := min(max(0, opusEffectiveLimit(*key)-key.OpusUsed)*opusUnit, totalWeight)
-				remaining := budget
-				for _, account := range accounts {
-					if account.Disabled {
-						continue
-					}
-					allocation := budget * weights[account.ID] / totalWeight
-					if allocation > remaining {
-						allocation = remaining
-					}
-					allocation = min(allocation, max(0, states[account.ID].Projected-opusAllocated(keys, account.ID)))
-					bucket := bucketFor(key, account.ID)
-					bucket.Balance = allocation
-					bucket.Seeded = true
-					key.OpusBuckets[account.ID] = bucket
-					remaining -= allocation
-				}
-				key.PolicyVersion = 2
-			}
-		}
-	}
+	migrateLegacyOpusPool(keys, states, accounts, count)
 	for _, account := range accounts {
 		if account.Disabled {
 			continue

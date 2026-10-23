@@ -25,12 +25,10 @@ type keyPolicyInput struct {
 }
 
 func applyPolicy(k *clientKey, input keyPolicyInput) error {
-	if input.Allocation != nil {
-		if input.FixedLimit != nil {
-			return errors.New("allocation_anlas and fixed_anlas_limit are mutually exclusive")
-		}
-		k.FixedLimit = *input.Allocation
-		k.AllowFixed = true
+	var err error
+	input, err = normalizeLegacyPolicy(input)
+	if err != nil {
+		return err
 	}
 	if input.AllowFixed != nil {
 		k.AllowFixed = *input.AllowFixed
