@@ -73,14 +73,7 @@ func openKeyStore(path string) (*keyStore, error) {
 		return nil, fmt.Errorf("decode key state: %w", err)
 	}
 	for i := range s.keys {
-		if s.keys[i].PolicyVersion == 0 {
-			s.keys[i].PolicyVersion = 1
-			s.keys[i].AllowFixed = true
-			s.keys[i].FixedLimit = s.keys[i].Allocated
-			s.keys[i].FixedSpent = s.keys[i].Spent
-			s.keys[i].FixedPending = s.keys[i].Pending
-			s.keys[i].Allocated, s.keys[i].Spent, s.keys[i].Pending = 0, 0, 0
-		}
+		normalizeLegacyKey(&s.keys[i])
 	}
 	return s, nil
 }
