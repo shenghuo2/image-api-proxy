@@ -107,7 +107,7 @@ func (s *settingsStore) setWithAccounting(value proxySettings, keys *keyStore) e
 			next[i].OpusBuckets[id] = bucket
 		}
 	}
-	if err := s.db.saveSettingsAndKeys(value, next); err != nil {
+	if err := s.db.saveSettingsAndKeys(value, keys.keys, next); err != nil {
 		return err
 	}
 	s.data, keys.keys = value, next
