@@ -36,6 +36,7 @@ export interface ClientKey {
   remaining_anlas: number
   queue_limit: number
   revoked: boolean
+  key_revealable?: boolean
   key?: string
 }
 
@@ -266,7 +267,8 @@ export const api = {
   imageOverview: (key: string, params: URLSearchParams) => request<ArchiveOverview>(key, `/admin/images/overview?${params}`),
   usageHours: (key: string, params: URLSearchParams) => request<UsageHours>(key, `/admin/usage/hours?${params}`),
   deleteImage: (key: string, id: string) => request<void>(key, `/admin/images/${id}`, 'DELETE'),
-  keys: (key: string) => request<ClientKey[]>(key, '/admin/keys'),
+  keys: (key: string) => request<ClientKey[]>(key, '/admin/keys?include_secret=false'),
+  revealKey: (key: string, id: string) => request<{ key: string }>(key, `/admin/keys/${id}/reveal`, 'POST'),
   quota: (key: string) => request<AdminQuota>(key, '/admin/quota'),
   queue: (key: string) => request<QueueState>(key, '/admin/queue'),
   refreshQuota: (key: string) => request<AdminQuota>(key, '/admin/quota/refresh', 'POST'),

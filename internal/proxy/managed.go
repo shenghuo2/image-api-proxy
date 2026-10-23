@@ -203,7 +203,7 @@ func (h *ManagedHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if r.URL.EscapedPath() != r.URL.Path || (r.URL.RawQuery != "" && r.URL.Path != "/admin/images" && r.URL.Path != "/admin/images/ips" && r.URL.Path != "/admin/images/overview" && r.URL.Path != "/admin/usage/hours" && r.URL.Path != "/admin/logs") {
+	if r.URL.EscapedPath() != r.URL.Path || (r.URL.RawQuery != "" && r.URL.Path != "/admin/images" && r.URL.Path != "/admin/images/ips" && r.URL.Path != "/admin/images/overview" && r.URL.Path != "/admin/usage/hours" && r.URL.Path != "/admin/logs" && !(r.URL.Path == "/admin/keys" && r.Method == http.MethodGet)) {
 		http.Error(w, "unsupported request target", http.StatusBadRequest)
 		return
 	}

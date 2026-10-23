@@ -50,6 +50,7 @@ type publicKey struct {
 	KeyQueueLength        int              `json:"key_queue_length"`
 	Revoked               bool             `json:"revoked"`
 	Key                   string           `json:"key,omitempty"`
+	KeyRevealable         bool             `json:"key_revealable,omitempty"`
 }
 
 func viewKey(k clientKey) publicKey {
@@ -86,12 +87,33 @@ func (h *ManagedHandler) viewAdminKey(k clientKey) publicKey {
 	} else if account, ok := h.accounts.find(view.AccountID); ok {
 		view.AccountName = account.Name
 	}
+	view.KeyRevealable = k.KeyCiphertext != ""
+	return view
+}
+
+func (h *ManagedHandler) decryptClientKey(k clientKey) (string, error) {
 	if k.KeyCiphertext != "" {
 		if raw, err := h.vault.open(k.KeyCiphertext); err == nil && hexHash(raw) == k.Hash {
-			view.Key = raw
+			return raw, nil
 		}
 	}
-	return view
+	return "", errors.New("key cannot be revealed; rotate the key to obtain a new secret")
+}
+
+func (h *ManagedHandler) revealClientKey(w http.ResponseWriter, id string) {
+	for _, key := range h.store.snapshot() {
+		if key.ID != id {
+			continue
+		}
+		raw, err := h.decryptClientKey(key)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
+		jsonReply(w, http.StatusOK, map[string]string{"key": raw})
+		return
+	}
+	http.Error(w, "key not found", http.StatusNotFound)
 }
 
 func (h *ManagedHandler) viewKey(k clientKey) publicKey {
@@ -223,10 +245,27 @@ func (h *ManagedHandler) serveAdmin(w http.ResponseWriter, r *http.Request) {
 	case r.URL.Path == "/admin/quota/refresh" && r.Method == http.MethodPost:
 		h.serveAdminQuota(w, r, true)
 	case r.URL.Path == "/admin/keys" && r.Method == http.MethodGet:
+		for field, values := range r.URL.Query() {
+			if field != "include_secret" || len(values) != 1 {
+				http.Error(w, "invalid key list query", http.StatusBadRequest)
+				return
+			}
+		}
+		includeSecret := r.URL.Query().Get("include_secret")
+		if includeSecret != "" && includeSecret != "true" && includeSecret != "false" {
+			http.Error(w, "invalid include_secret", http.StatusBadRequest)
+			return
+		}
 		keys := h.store.snapshot()
 		out := make([]publicKey, 0, len(keys))
 		for _, key := range keys {
-			out = append(out, h.viewAdminKey(key))
+			view := h.viewAdminKey(key)
+			// Preserve the legacy API contract. The console explicitly opts out of
+			// secrets and uses the per-key reveal action instead.
+			if includeSecret != "false" {
+				view.Key, _ = h.decryptClientKey(key)
+			}
+			out = append(out, view)
 		}
 		jsonReply(w, http.StatusOK, out)
 	case r.URL.Path == "/admin/keys" && r.Method == http.MethodPost:
@@ -270,6 +309,8 @@ func (h *ManagedHandler) serveAdmin(w http.ResponseWriter, r *http.Request) {
 		h.reconcile(w, r, strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/admin/keys/"), "/reconcile"), *body.Charged, body.OpusCharged, body.OpusChargedByAccount)
 	case strings.HasPrefix(r.URL.Path, "/admin/keys/") && strings.HasSuffix(r.URL.Path, "/rotate") && r.Method == http.MethodPost:
 		h.rotateKey(w, r, strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/admin/keys/"), "/rotate"))
+	case strings.HasPrefix(r.URL.Path, "/admin/keys/") && strings.HasSuffix(r.URL.Path, "/reveal") && r.Method == http.MethodPost:
+		h.revealClientKey(w, strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/admin/keys/"), "/reveal"))
 	case strings.HasPrefix(r.URL.Path, "/admin/keys/") && r.Method == http.MethodDelete:
 		id := strings.TrimPrefix(r.URL.Path, "/admin/keys/")
 		err := h.store.update(func(keys []clientKey) ([]clientKey, error) {

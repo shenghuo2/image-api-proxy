@@ -83,7 +83,9 @@ curl -H "Authorization: Bearer $ADMIN_KEY" -H 'Content-Type: application/json' \
 | `DELETE /admin/accounts/{id}` | 删除没有绑定 key 的账号；有固定绑定 key 时先处理 key |
 | `GET /admin/accounts/{id}/quota` | 查询单账号缓存额度及有限固定分配额 |
 | `POST /admin/accounts/{id}/quota/refresh` | 请求刷新单账号额度；受最短 30 秒刷新间隔限制 |
-| `GET /admin/keys` | 列出每把 key 的权限、额度与状态；可解密的新 key 含 `key` 字段 |
+| `GET /admin/keys?include_secret=false` | 列出每把 key 的权限、额度与状态；不解密或返回明文，`key_revealable` 表示存有可供查看的密文 |
+| `GET /admin/keys` | 兼容旧客户端，仍对可解密的新 key 返回 `key`；新集成应显式使用 `include_secret=false` |
+| `POST /admin/keys/{id}/reveal` | 显式查看单把 key，返回 `{"key":"pst-..."}`；旧哈希或无法解密的 key 返回 409，需轮换 |
 | `GET /admin/queue` | 读取当前执行请求、等待池顺序、持久化任务 ID、请求来源 key 名称及全局等待容量；只读取本地队列，不请求官方额度 |
 | `GET /admin/usage/hours` | 最近至多 8 天的成功生成时间桶，供“用量统计”热力图使用 |
 | `GET /admin/settings` | 查看全局多图、归档及管理页面路径设置 |
