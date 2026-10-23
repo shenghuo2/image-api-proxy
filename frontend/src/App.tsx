@@ -71,8 +71,13 @@ function Modal({ title, children, onClose, width = 'normal' }: { title: string; 
   const titleID = useId()
   useEffect(() => {
     const node = ref.current
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null
     node?.showModal()
-    return () => node?.close()
+    return () => {
+      node?.close()
+      if (previous?.isConnected && !previous.hasAttribute('disabled')) previous.focus({ preventScroll: true })
+      else document.getElementById('main-content')?.focus({ preventScroll: true })
+    }
   }, [])
   return <dialog ref={ref} aria-labelledby={titleID} className={`modal modal-${width}`} onCancel={(event) => { event.preventDefault(); onClose() }} onClick={(event) => { if (event.target === event.currentTarget) onClose() }}>
     <div className="modal-head"><h2 id={titleID}>{title}</h2><IconAction label="关闭" icon={<X size={18} />} onClick={onClose} /></div>
