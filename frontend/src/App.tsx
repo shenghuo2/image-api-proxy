@@ -195,7 +195,7 @@ function AccountsPage({ accounts, keys, quota, busy, onCreate, onEdit, onDelete,
 
 function KeyActions({ item, onEdit, onReconcile, onRevoke, onReveal, onRotate }: { item: ClientKey; onEdit: () => void; onReconcile: () => void; onRevoke: () => void; onReveal: () => void; onRotate: () => void }) {
   if (item.revoked) return <span className="muted-text">—</span>
-  return <div className="row-actions">{item.key && <IconAction label={`查看 ${item.name} 的密钥`} icon={<Eye size={16} />} onClick={onReveal} />}<IconAction label={`轮换 ${item.name} 的密钥`} icon={<RotateCw size={16} />} onClick={onRotate} /><IconAction label={`编辑 ${item.name}`} icon={<Pencil size={16} />} onClick={onEdit} />{item.pending_anlas + item.opus_pending_images > 0 && <IconAction label={`核对 ${item.name}`} icon={<SlidersHorizontal size={16} />} onClick={onReconcile} />}<IconAction label={`撤销 ${item.name}`} icon={<Trash2 size={16} />} onClick={onRevoke} danger /></div>
+  return <div className="row-actions">{item.key_revealable && <IconAction label={`查看 ${item.name} 的密钥`} icon={<Eye size={16} />} onClick={onReveal} />}<IconAction label={`轮换 ${item.name} 的密钥`} icon={<RotateCw size={16} />} onClick={onRotate} /><IconAction label={`编辑 ${item.name}`} icon={<Pencil size={16} />} onClick={onEdit} />{item.pending_anlas + item.opus_pending_images > 0 && <IconAction label={`核对 ${item.name}`} icon={<SlidersHorizontal size={16} />} onClick={onReconcile} />}<IconAction label={`撤销 ${item.name}`} icon={<Trash2 size={16} />} onClick={onRevoke} danger /></div>
 }
 
 function KeysPage({ keys, onCreate, onEdit, onReconcile, onRevoke, onReveal, onRotate }: { keys: ClientKey[]; onCreate: () => void; onEdit: (key: ClientKey) => void; onReconcile: (key: ClientKey) => void; onRevoke: (key: ClientKey) => void; onReveal: (key: ClientKey) => void; onRotate: (key: ClientKey) => void }) {
@@ -508,6 +508,12 @@ export function App() {
     await load(adminKey)
   })
 
+  const reveal = (key: ClientKey) => mutate(async () => {
+    const result = await api.revealKey(adminKey, key.id)
+    setCopied(false)
+    setDialog({ type: 'reveal', key: result.key, name: key.name })
+  })
+
   const reconcile = (key: ClientKey, charged: number, opus: number, byAccount?: Record<string, number>) => mutate(async () => {
     await api.reconcile(adminKey, key.id, charged, opus, byAccount)
     setDialog(null)
@@ -525,7 +531,7 @@ export function App() {
         {view === 'overview' && <Overview keys={keys} quota={quota} quotaError={quotaError} onRefreshQuota={() => void refreshQuota()} refreshingQuota={refreshingQuota} setView={setView} onCreate={startCreateKey} />}
         {view === 'queue' && <QueuePage adminKey={adminKey} keys={keys} onAuthFailure={logout} />}
         {view === 'accounts' && <AccountsPage accounts={accounts} keys={keys} quota={quota} busy={busy} onCreate={() => setDialog({ type: 'account-create' })} onEdit={(account) => setDialog({ type: 'account-edit', account })} onDelete={(account) => setDialog({ type: 'account-delete', account })} onRefresh={(account) => void refreshAccount(account)} />}
-        {view === 'keys' && <KeysPage keys={keys} onCreate={startCreateKey} onEdit={(key) => setDialog({ type: 'edit', key })} onReconcile={(key) => setDialog({ type: 'reconcile', key })} onRevoke={(key) => setDialog({ type: 'revoke', key })} onReveal={(key) => { if (key.key) { setCopied(false); setDialog({ type: 'reveal', key: key.key, name: key.name }) } }} onRotate={(key) => setDialog({ type: 'rotate', key })} />}
+        {view === 'keys' && <KeysPage keys={keys} onCreate={startCreateKey} onEdit={(key) => setDialog({ type: 'edit', key })} onReconcile={(key) => setDialog({ type: 'reconcile', key })} onRevoke={(key) => setDialog({ type: 'revoke', key })} onReveal={(key) => void reveal(key)} onRotate={(key) => setDialog({ type: 'rotate', key })} />}
         {view === 'usage' && <UsagePage keys={keys} adminKey={adminKey} />}
         {view === 'archive' && showArchive && <ArchivePage adminKey={adminKey} keys={keys} onStatsChange={setArchiveStats} />}
         {view === 'logs' && <LogsPage adminKey={adminKey} keys={keys} accounts={accounts} onAuthFailure={logout} />}

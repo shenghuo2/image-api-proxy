@@ -91,6 +91,21 @@ func TestKeyRevealRotationAndLegacyLedger(t *testing.T) {
 	if len(keys) != 2 || keys[0].Key != "" || keys[1].Key != raw || keys[1].OpusEffectiveLimit != 173 {
 		t.Fatalf("admin list: %+v", keys)
 	}
+	metadata := httptest.NewRecorder()
+	req = httptest.NewRequest("GET", "/admin/keys?include_secret=false", nil)
+	req.Header.Set("Authorization", "Bearer "+testAdminKey)
+	h.ServeHTTP(metadata, req)
+	if metadata.Code != 200 || json.Unmarshal(metadata.Body.Bytes(), &keys) != nil || len(keys) != 2 || keys[0].KeyRevealable || !keys[1].KeyRevealable || strings.Contains(metadata.Body.String(), raw) || strings.Contains(metadata.Body.String(), `"key":`) {
+		t.Fatalf("metadata list exposed a secret or lost reveal availability: %s", metadata.Body.String())
+	}
+	id := created["client"].(map[string]any)["id"].(string)
+	revealed := doManaged(t, managedRequest(t, "POST", server.URL+"/admin/keys/"+id+"/reveal", testAdminKey, nil), 200)
+	if revealed["key"] != raw {
+		t.Fatal("explicit reveal did not return the key")
+	}
+	doManaged(t, managedRequest(t, "POST", server.URL+"/admin/keys/"+id+"/reveal", raw, nil), 401)
+	doManaged(t, managedRequest(t, "POST", server.URL+"/admin/keys/legacy/reveal", testAdminKey, nil), 409)
+	doManaged(t, managedRequest(t, "POST", server.URL+"/admin/keys/missing/reveal", testAdminKey, nil), 404)
 	client := doManaged(t, managedRequest(t, "GET", server.URL+"/quota", raw, nil), 200)
 	if _, found := client["key"]; found {
 		t.Fatal("client quota exposed plaintext key")
@@ -108,7 +123,7 @@ func TestKeyRevealRotationAndLegacyLedger(t *testing.T) {
 			restored = candidate
 		}
 	}
-	if restarted.viewAdminKey(restored).Key != raw {
+	if restoredRaw, err := restarted.decryptClientKey(restored); err != nil || restoredRaw != raw {
 		t.Fatal("key unavailable after restart")
 	}
 	rotated := doManaged(t, managedRequest(t, "POST", server.URL+"/admin/keys/legacy/rotate", testAdminKey, nil), 200)
