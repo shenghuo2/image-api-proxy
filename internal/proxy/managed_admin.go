@@ -294,7 +294,7 @@ func (h *ManagedHandler) serveAdmin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *ManagedHandler) serveAdminQuota(w http.ResponseWriter, r *http.Request, force bool) {
-	release, err := h.enter(r.Context(), "", r.Method+" "+r.URL.Path, -1)
+	quotas, release, err := h.adminQuotas(r, "", force)
 	if err != nil {
 		h.queueError(w, err)
 		return
@@ -311,8 +311,8 @@ func (h *ManagedHandler) serveAdminQuota(w http.ResponseWriter, r *http.Request,
 		if account.Disabled {
 			continue
 		}
-		current, err := h.currentQuota(r.Context(), account.ID, force)
-		if err != nil {
+		current := quotas[account.ID]
+		if current == nil {
 			accountErrors = append(accountErrors, map[string]string{"account_id": account.ID, "name": account.Name})
 			continue
 		}
@@ -675,5 +675,6 @@ func (h *ManagedHandler) reconcile(w http.ResponseWriter, r *http.Request, id st
 	// Re-fetch after manual reconciliation instead of applying its delta twice.
 	h.quotas = make(map[string]*quotaSnapshot)
 	h.lastQuotaAttempt = make(map[string]time.Time)
+	h.quotaEpoch++
 	jsonReply(w, http.StatusOK, h.viewKey(updated))
 }
