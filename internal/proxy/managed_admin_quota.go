@@ -1,0 +1,143 @@
+package proxy
+
+import (
+	"net/http"
+	"sync"
+	"time"
+)
+
+type adminQuotaRefresh struct {
+	account   upstreamAccount
+	token     string
+	previous  *quotaSnapshot
+	epoch     uint64
+	started   time.Time
+	quota     upstreamQuota
+	refreshed time.Time
+	err       error
+}
+
+// adminQuotas fetches upstream balances outside the generation FIFO. The returned
+// release function keeps the FIFO held only while the caller constructs its view.
+func (h *ManagedHandler) adminQuotas(r *http.Request, accountID string, force bool) (map[string]*quotaSnapshot, func(), error) {
+	enter := func() (func(), error) {
+		return h.enter(r.Context(), "", r.Method+" "+r.URL.Path, -1)
+	}
+	release, err := enter()
+	if err != nil {
+		return nil, nil, err
+	}
+	handedOff := false
+	defer func() {
+		if !handedOff && release != nil {
+			release()
+		}
+	}()
+	accounts := h.accounts.snapshot()
+	results := make(map[string]*quotaSnapshot)
+	var refreshes []*adminQuotaRefresh
+	now := time.Now()
+	floor := min(30*time.Second, h.quotaTTL)
+	for _, account := range accounts {
+		if account.Disabled || accountID != "" && account.ID != accountID {
+			continue
+		}
+		previous := h.quotas[account.ID]
+		ttl := h.quotaTTL
+		if force {
+			ttl = floor
+		}
+		if previous != nil && now.Sub(previous.Refreshed) < ttl {
+			results[account.ID] = previous
+			continue
+		}
+		if _, fetching := h.adminQuotaFetching.Load(account.ID); fetching {
+			results[account.ID] = previous
+			continue
+		}
+		if now.Sub(h.lastQuotaAttempt[account.ID]) < floor {
+			continue
+		}
+		token, tokenErr := h.vault.open(account.TokenCiphertext)
+		if tokenErr != nil {
+			continue
+		}
+		h.adminQuotaFetching.Store(account.ID, now)
+		h.lastQuotaAttempt[account.ID] = now
+		refreshes = append(refreshes, &adminQuotaRefresh{account: account, token: token, previous: previous, epoch: h.quotaEpoch, started: now})
+	}
+	if len(refreshes) == 0 {
+		h.projectAdminQuotas(results)
+		handedOff = true
+		return results, release, nil
+	}
+	defer func() {
+		for _, refresh := range refreshes {
+			h.adminQuotaFetching.CompareAndDelete(refresh.account.ID, refresh.started)
+		}
+	}()
+	release()
+	release = nil
+
+	var workers sync.WaitGroup
+	limit := make(chan struct{}, 4)
+	for _, refresh := range refreshes {
+		workers.Add(1)
+		go func(refresh *adminQuotaRefresh) {
+			defer workers.Done()
+			select {
+			case limit <- struct{}{}:
+				defer func() { <-limit }()
+			case <-r.Context().Done():
+				refresh.err = r.Context().Err()
+				return
+			}
+			refresh.quota, refresh.err = h.fetchQuota(r.Context(), refresh.token)
+			refresh.refreshed = time.Now()
+		}(refresh)
+	}
+	workers.Wait()
+	release, err = enter()
+	if err != nil {
+		return nil, nil, err
+	}
+	// Cached pointers collected before the fetch may have been replaced meanwhile.
+	for id := range results {
+		// An overlapping refresh may still have no cached snapshot.
+		results[id] = h.quotas[id]
+	}
+	for _, refresh := range refreshes {
+		id := refresh.account.ID
+		account, ok := h.accounts.find(id)
+		if !ok || account.Disabled || account.TokenCiphertext != refresh.account.TokenCiphertext {
+			delete(results, id)
+			continue
+		}
+		if refresh.epoch != h.quotaEpoch || h.quotas[id] != refresh.previous {
+			// Never undo a reservation or a newer official snapshot with an old read.
+			results[id] = h.quotas[id]
+			continue
+		}
+		if refresh.err == nil {
+			if q, publishErr := h.publishQuota(id, refresh.token, refresh.quota, refresh.refreshed); publishErr == nil {
+				results[id] = q
+			}
+		}
+	}
+	h.projectAdminQuotas(results)
+	handedOff = true
+	return results, release, nil
+}
+
+func (h *ManagedHandler) projectAdminQuotas(results map[string]*quotaSnapshot) {
+	for id, q := range results {
+		account, ok := h.accounts.find(id)
+		if !ok || account.Disabled || q == nil {
+			delete(results, id)
+			continue
+		}
+		if _, err := h.predictQuota(id, q, time.Now()); err != nil {
+			delete(results, id)
+		}
+	}
+}

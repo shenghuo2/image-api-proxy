@@ -36,30 +36,32 @@ type ManagedConfig struct {
 }
 
 type ManagedHandler struct {
-	adminHash        [sha256.Size]byte
-	adminOrigin      string
-	store            *keyStore
-	accounts         *accountStore
-	vault            keyVault
-	settings         *settingsStore
-	jobs             *jobStore
-	db               *stateDB
-	archive          *archiveManager
-	logs             *requestLogStore
-	trustedProxies   []*net.IPNet
-	jobStaging       chan struct{}
-	queueMu          sync.Mutex
-	queueSize        int
-	draining         bool
-	waiting          []*ticket
-	active           *ticket
-	client           *http.Client
-	imageURL         *url.URL
-	image            *httputil.ReverseProxy
-	quotaTTL         time.Duration
-	quotas           map[string]*quotaSnapshot
-	lastQuotaAttempt map[string]time.Time
-	poolCursor       int
+	adminHash          [sha256.Size]byte
+	adminOrigin        string
+	store              *keyStore
+	accounts           *accountStore
+	vault              keyVault
+	settings           *settingsStore
+	jobs               *jobStore
+	db                 *stateDB
+	archive            *archiveManager
+	logs               *requestLogStore
+	trustedProxies     []*net.IPNet
+	jobStaging         chan struct{}
+	queueMu            sync.Mutex
+	queueSize          int
+	draining           bool
+	waiting            []*ticket
+	active             *ticket
+	client             *http.Client
+	imageURL           *url.URL
+	image              *httputil.ReverseProxy
+	quotaTTL           time.Duration
+	quotas             map[string]*quotaSnapshot
+	lastQuotaAttempt   map[string]time.Time
+	poolCursor         int
+	adminQuotaFetching sync.Map // account ID -> refresh start time; cleanup also runs on cancellation
+	quotaEpoch         uint64
 }
 
 func (h *ManagedHandler) AdminUIPath() string {
@@ -318,21 +320,14 @@ func (h *ManagedHandler) currentQuota(ctx context.Context, accountID string, for
 	}
 	now := time.Now()
 	if q := h.quotas[accountID]; q != nil && now.Sub(q.Refreshed) < h.quotaTTL && !force {
-		if state, err := h.predictOpusAccount(accountID, now); err != nil {
-			return nil, err
-		} else if state != nil {
-			projected := float64(state.Projected) * 100 / float64(opusFullUnits)
-			q.OpusProjected = &projected
-			q.OpusPredicted = state.Predicted
-			q.OpusNextPercentAt = state.NextPercentAt
-		}
-		return q, nil
+		return h.predictQuota(accountID, q, now)
 	}
 	refreshFloor := min(30*time.Second, h.quotaTTL)
 	if q := h.quotas[accountID]; force && q != nil && now.Sub(q.Refreshed) < refreshFloor {
 		return q, nil
 	}
-	if attempt := h.lastQuotaAttempt[accountID]; !attempt.IsZero() && now.Sub(attempt) < refreshFloor {
+	_, adminFetching := h.adminQuotaFetching.Load(accountID)
+	if attempt := h.lastQuotaAttempt[accountID]; !attempt.IsZero() && now.Sub(attempt) < refreshFloor && !adminFetching {
 		return nil, errors.New("quota refresh backoff")
 	}
 	h.lastQuotaAttempt[accountID] = now
@@ -341,7 +336,23 @@ func (h *ManagedHandler) currentQuota(ctx context.Context, accountID string, for
 		slog.Warn("upstream quota refresh failed", "error", err)
 		return nil, err
 	}
-	refreshed := time.Now()
+	return h.publishQuota(accountID, token, quota, time.Now())
+}
+
+// The caller owns the FIFO when publishing or projecting cached balances.
+func (h *ManagedHandler) predictQuota(accountID string, q *quotaSnapshot, now time.Time) (*quotaSnapshot, error) {
+	state, err := h.predictOpusAccount(accountID, now)
+	if err != nil {
+		return nil, err
+	}
+	if state != nil {
+		projected := float64(state.Projected) * 100 / float64(opusFullUnits)
+		q.OpusProjected, q.OpusPredicted, q.OpusNextPercentAt = &projected, state.Predicted, state.NextPercentAt
+	}
+	return q, nil
+}
+
+func (h *ManagedHandler) publishQuota(accountID, token string, quota upstreamQuota, refreshed time.Time) (*quotaSnapshot, error) {
 	state, err := h.syncOpusAccount(accountID, token, quota, refreshed)
 	if err != nil {
 		return nil, err
@@ -724,6 +735,7 @@ func (h *ManagedHandler) executeJob(w http.ResponseWriter, r *http.Request, key 
 		http.Error(w, err.Error(), http.StatusPaymentRequired)
 		return
 	}
+	h.quotaEpoch++ // An admin refresh started before this reservation is now stale.
 	q.Fixed -= hold.Fixed
 	q.Purchased -= hold.Purchased
 	if trace != nil {

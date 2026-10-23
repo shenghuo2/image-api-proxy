@@ -235,6 +235,8 @@ func (h *ManagedHandler) updateAccount(w http.ResponseWriter, r *http.Request, i
 	}
 	delete(h.quotas, id)
 	delete(h.lastQuotaAttempt, id)
+	h.adminQuotaFetching.Delete(id)
+	h.quotaEpoch++
 	jsonReply(w, http.StatusOK, h.viewAccount(updated, h.store.snapshot()))
 }
 
@@ -273,11 +275,13 @@ func (h *ManagedHandler) deleteAccount(w http.ResponseWriter, r *http.Request, i
 	}
 	delete(h.quotas, id)
 	delete(h.lastQuotaAttempt, id)
+	h.adminQuotaFetching.Delete(id)
+	h.quotaEpoch++
 	w.WriteHeader(http.StatusNoContent)
 }
 
 func (h *ManagedHandler) serveAccountQuota(w http.ResponseWriter, r *http.Request, id string, force bool) {
-	release, err := h.enter(r.Context(), "", r.Method+" "+r.URL.Path, -1)
+	quotas, release, err := h.adminQuotas(r, id, force)
 	if err != nil {
 		h.queueError(w, err)
 		return
@@ -288,8 +292,8 @@ func (h *ManagedHandler) serveAccountQuota(w http.ResponseWriter, r *http.Reques
 		http.NotFound(w, r)
 		return
 	}
-	q, err := h.currentQuota(r.Context(), id, force)
-	if err != nil {
+	q := quotas[id]
+	if q == nil {
 		http.Error(w, "upstream quota unavailable", http.StatusBadGateway)
 		return
 	}
