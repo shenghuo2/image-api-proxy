@@ -24,6 +24,7 @@ type DialogState =
   | { type: 'account-create' }
   | { type: 'account-edit'; account: Account }
   | { type: 'account-delete'; account: Account }
+  | { type: 'charge-pending' }
   | null
 
 const sessionKey = 'novelai-proxy-admin-key'
@@ -232,7 +233,7 @@ function UsagePage({ keys, adminKey }: { keys: ClientKey[]; adminKey: string }) 
   </>
 }
 
-function SettingsPage({ settings, busy, onChange, onSaveAdminPath }: { settings: AdminSettings | null; busy: boolean; onChange: (changes: Partial<AdminSettings>) => void; onSaveAdminPath: (path: string) => Promise<void> }) {
+function SettingsPage({ settings, busy, onChange, onSaveAdminPath, onConfirmChargePending }: { settings: AdminSettings | null; busy: boolean; onChange: (changes: Partial<AdminSettings>) => void; onSaveAdminPath: (path: string) => Promise<void>; onConfirmChargePending: () => void }) {
   const [days, setDays] = useSettingsDraft(settings?.archive_retention_days, 30)
   const [capacity, setCapacity] = useSettingsDraft(settings ? settings.archive_max_bytes / 1073741824 : undefined, 20)
   const [adminPath, setAdminPath] = useSettingsDraft(settings?.admin_ui_path, '/console')
@@ -252,7 +253,7 @@ function SettingsPage({ settings, busy, onChange, onSaveAdminPath }: { settings:
       <div className="policy-row"><div className="policy-row-top"><div><strong>允许分配单次多图</strong><small>开启后可在单个密钥中单独授权；多图请求全部消耗点数，不使用 Opus 配额</small></div><label className="switch"><input type="checkbox" checked={settings?.allow_multi_image ?? false} disabled={!settings || busy} onChange={(event) => onChange({ allow_multi_image: event.target.checked })} aria-label="允许分配单次多图" /><span /></label></div></div>
     </section>
     <section className="page-section settings-section"><div className="section-heading"><h2>计费核对</h2></div>
-      <div className="policy-row"><div className="policy-row-top"><div><strong>待核对预留全部计费</strong><small>开启时立即将已有待核对预留计入本地预算，之后未确认的请求也按预留计费；不会重复扣减或增加成功次数。关闭后仅影响之后的请求。</small></div><label className="switch"><input type="checkbox" checked={settings?.charge_pending_as_spent ?? false} disabled={!settings || busy} onChange={(event) => onChange({ charge_pending_as_spent: event.target.checked })} aria-label="待核对预留全部计费" /><span /></label></div></div>
+      <div className="policy-row"><div className="policy-row-top"><div><strong>待核对预留全部计费</strong><small>开启时立即将已有待核对预留计入本地预算，之后未确认的请求也按预留计费；不会重复扣减或增加成功次数。关闭后仅影响之后的请求。</small></div><label className="switch"><input type="checkbox" checked={settings?.charge_pending_as_spent ?? false} disabled={!settings || busy} onChange={(event) => { if (event.target.checked) onConfirmChargePending(); else onChange({ charge_pending_as_spent: false }) }} aria-label="待核对预留全部计费" /><span /></label></div></div>
     </section>
     <section className="page-section settings-section"><div className="section-heading"><h2>请求日志</h2></div>
       <div className="policy-row"><div className="policy-row-top"><div><strong>记录生成和图片工具请求</strong><small>记录参数、账号、错误原因和预算处理；不保存 key、提示词或图片内容</small></div><label className="switch"><input type="checkbox" checked={settings?.logs_enabled ?? true} disabled={!settings || busy} onChange={(event) => onChange({ logs_enabled: event.target.checked })} aria-label="开启请求日志" /><span /></label></div></div>
@@ -317,14 +318,14 @@ function AccountForm({ existing, accounts, busy, error, onSave, onClose }: { exi
   const [token, setToken] = useState('')
   const [enabled, setEnabled] = useState(existing?.enabled ?? true)
   const [provider, setProvider] = useState<Account['provider']>(existing?.provider ?? 'novelai')
-  const [origin, setOrigin] = useState(existing?.origin ?? 'https://momo.bailan.shop')
+  const [origin, setOrigin] = useState(existing?.origin ?? '')
   const [models, setModels] = useState<string[]>(existing?.enabled_models ?? newAPIModelOptions.map(([id]) => id))
   const [fallbackAccountID, setFallbackAccountID] = useState(existing?.fallback_account_id ?? '')
   const [fallbackHighSteps, setFallbackHighSteps] = useState(existing?.fallback_high_steps ?? false)
   return <form className="policy-form" onSubmit={(event) => { event.preventDefault(); void onSave({ name: name.trim(), token: token.trim(), enabled, provider, ...(provider === 'new_api' ? { origin: origin.trim(), enabled_models: models, fallback_account_id: fallbackAccountID, fallback_high_steps: fallbackHighSteps } : {}) }) }}>
     <div className="field"><label htmlFor="account-name">账号名称</label><input id="account-name" value={name} maxLength={80} onChange={(event) => setName(event.target.value)} required autoFocus /></div>
     <div className="field"><label htmlFor="account-provider">账号类型</label><select id="account-provider" value={provider} disabled={Boolean(existing)} onChange={(event) => setProvider(event.target.value as Account['provider'])}><option value="novelai">NovelAI 官方</option><option value="new_api">New API 中转站</option></select></div>
-    {provider === 'new_api' && <><div className="field"><label htmlFor="account-origin">中转站地址</label><input id="account-origin" type="url" value={origin} onChange={(event) => setOrigin(event.target.value)} required /></div><fieldset className="model-options"><legend>启用模型</legend>{newAPIModelOptions.map(([id, label]) => <label key={id}><input type="checkbox" checked={models.includes(id)} onChange={(event) => setModels((current) => event.target.checked ? [...current, id] : current.filter((model) => model !== id))} />{label}</label>)}</fieldset><p className="modal-note">4.5 Full 的流式请求可能返回上游 402。</p></>}
+    {provider === 'new_api' && <><div className="field"><label htmlFor="account-origin">中转站地址</label><input id="account-origin" type="url" value={origin} placeholder="https://relay.example.com" aria-describedby="account-origin-hint" autoComplete="off" spellCheck={false} onChange={(event) => setOrigin(event.target.value)} required /><small id="account-origin-hint">填写你使用的中转站 HTTP(S) 根地址，不含路径或密钥。</small></div><fieldset className="model-options"><legend>启用模型</legend>{newAPIModelOptions.map(([id, label]) => <label key={id}><input type="checkbox" checked={models.includes(id)} onChange={(event) => setModels((current) => event.target.checked ? [...current, id] : current.filter((model) => model !== id))} />{label}</label>)}</fieldset><p className="modal-note">4.5 Full 的流式请求可能返回上游 402。</p></>}
     {provider === 'new_api' && <><div className="field"><label htmlFor="account-fallback">备用官方账号</label><select id="account-fallback" value={fallbackAccountID} onChange={(event) => { setFallbackAccountID(event.target.value); if (!event.target.value) setFallbackHighSteps(false) }}><option value="">不使用备用账号</option>{accounts.filter((account) => account.provider === 'novelai').map((account) => <option key={account.id} value={account.id} disabled={!account.enabled && account.id !== fallbackAccountID}>{account.name}{account.enabled ? '' : '（已停用）'}</option>)}</select></div><p className="modal-note">图生图、重绘、Enhance、超分、Vibe 编码和导演工具使用备用账号。请在设备密钥中授权所需点数或 Opus；修改备用账号前需关闭绑定密钥的 Opus 并处理其待核对量。</p><div className="policy-row"><div className="policy-row-top"><div><strong>允许备用官方账号补充超过 28 steps</strong><small>账号总开关；开启后，还需在各密钥中单独授权，29–50 steps 才使用备用官方账号。关闭时，高步数文生图继续走中转站，图生图、重绘和 Enhance 仅可用备用账号生成至 28 steps。</small></div><label className="switch"><input type="checkbox" checked={fallbackHighSteps} disabled={busy || !fallbackAccountID || (!fallbackHighSteps && !accounts.find((account) => account.id === fallbackAccountID)?.enabled)} onChange={(event) => setFallbackHighSteps(event.target.checked)} aria-label="允许备用官方账号补充超过 28 steps" /><span /></label></div></div></>}
     <div className="field"><label htmlFor="account-token">{provider === 'new_api' ? existing ? '替换中转站 Key（可选）' : '中转站 Key' : existing ? '替换 NovelAI Token（可选）' : 'NovelAI Token'}</label><input id="account-token" type="password" value={token} minLength={16} onChange={(event) => setToken(event.target.value)} autoComplete="off" required={!existing} /></div>
     <div className="policy-row"><div className="policy-row-top"><strong>启用账号</strong><label className="switch"><input type="checkbox" checked={enabled} onChange={(event) => setEnabled(event.target.checked)} aria-label="启用账号" /><span /></label></div></div>
@@ -442,6 +443,7 @@ export function App() {
       setSettings(previous)
       throw cause
     }
+    if (changes.charge_pending_as_spent) setDialog(null)
     await load(adminKey)
   })
 
@@ -535,7 +537,7 @@ export function App() {
         {view === 'usage' && <UsagePage keys={keys} adminKey={adminKey} />}
         {view === 'archive' && showArchive && <ArchivePage adminKey={adminKey} keys={keys} onStatsChange={setArchiveStats} />}
         {view === 'logs' && <LogsPage adminKey={adminKey} keys={keys} accounts={accounts} onAuthFailure={logout} />}
-        {view === 'settings' && <SettingsPage settings={settings} busy={busy} onChange={(changes) => void changeSettings(changes)} onSaveAdminPath={changeAdminPath} />}
+        {view === 'settings' && <SettingsPage settings={settings} busy={busy} onChange={(changes) => void changeSettings(changes)} onSaveAdminPath={changeAdminPath} onConfirmChargePending={() => { setError(null); setDialog({ type: 'charge-pending' }) }} />}
       </main>
     </div>
     {(dialog?.type === 'create' || dialog?.type === 'edit') && <Modal title={dialog.type === 'create' ? '签发密钥' : `编辑 ${dialog.key.name}`} onClose={() => setDialog(null)}><KeyForm existing={dialog.type === 'edit' ? dialog.key : undefined} accounts={accounts} multiImageAvailable={settings?.allow_multi_image ?? false} busy={busy} error={error} onSave={savePolicy} onClose={() => setDialog(null)} /></Modal>}
@@ -544,6 +546,7 @@ export function App() {
     {dialog?.type === 'revoke' && <Modal title="撤销密钥" onClose={() => setDialog(null)}><div className="modal-body"><p>确认撤销 <strong>{dialog.key.name}</strong>？该密钥将立即无法访问代理。</p><div className="modal-actions"><Button label="取消" variant="secondary" onClick={() => setDialog(null)} /><Button label="撤销密钥" variant="destructive" isLoading={busy} onClick={() => void revoke(dialog.key)} /></div></div></Modal>}
     {dialog?.type === 'rotate' && <Modal title="轮换密钥" onClose={() => setDialog(null)}><div className="modal-body"><p>确认轮换 <strong>{dialog.key.name}</strong>？旧密钥会立即失效；额度和累计用量保留。</p><div className="modal-actions"><Button label="取消" variant="secondary" onClick={() => setDialog(null)} /><Button label="轮换密钥" variant="primary" isLoading={busy} onClick={() => void rotate(dialog.key)} /></div></div></Modal>}
     {dialog?.type === 'reconcile' && <ReconcileModal item={dialog.key} accounts={accounts} busy={busy} error={error} onClose={() => setDialog(null)} onSave={(charged, opus, byAccount) => reconcile(dialog.key, charged, opus, byAccount)} />}
+    {dialog?.type === 'charge-pending' && <Modal title="确认全部计费" onClose={() => { if (!busy) setDialog(null) }}><div className="modal-body"><p>开启后，所有密钥已有的待核对 Anlas 和 Opus 预留将立即提交为本地计费，之后未确认的请求也会按预留计费。</p><p><strong>已提交的待核对状态无法恢复，关闭此设置也不能撤销。</strong>如需核实实际扣费，请先在密钥管理中逐项核对。</p>{error && <div className="form-error" role="alert">{error}</div>}<div className="modal-actions"><Button label="取消" variant="secondary" isDisabled={busy} onClick={() => setDialog(null)} /><Button label="确认全部计费并开启" variant="destructive" isLoading={busy} onClick={() => void changeSettings({ charge_pending_as_spent: true })} /></div></div></Modal>}
     {dialog?.type === 'reveal' && <Modal title="客户端密钥" onClose={() => setDialog(null)}><div className="modal-body"><p><strong>{dialog.name}</strong> 的客户端密钥</p><div className="secret-line"><code>{dialog.key}</code><IconAction label={copied ? '已复制' : '复制密钥'} icon={copied ? <Check size={17} /> : <Copy size={17} />} onClick={() => { void navigator.clipboard.writeText(dialog.key).then(() => setCopied(true)).catch(() => setError('复制失败，请手动选择密钥。')) }} /></div><div className="modal-actions"><Button label="完成" variant="primary" onClick={() => setDialog(null)} /></div></div></Modal>}
   </div>
 }
