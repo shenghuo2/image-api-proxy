@@ -3,9 +3,11 @@ package proxy
 import (
 	"encoding/json"
 	"fmt"
+	"image/color"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -55,13 +57,20 @@ func TestAdminArchiveFiltersAndOverview(t *testing.T) {
 	checkCount("ip=198.51.100.7&ip=203.0.113.24", 3)
 	checkCount("exclude_ip=198.51.100.7", 2)
 	checkCount("exclude_ip=198.51.100.7&exclude_ip=203.0.113.24", 1)
+	response := archiveAdminGet(t, h, "/admin/images?ip=198.51.100.7&from="+url.QueryEscape(base.Add(time.Hour).Format(time.RFC3339)))
+	var grouped struct {
+		Items []archiveImage `json:"items"`
+	}
+	if response.Code != 200 || json.Unmarshal(response.Body.Bytes(), &grouped) != nil || len(grouped.Items) != 1 || grouped.Items[0].GroupSize != 2 {
+		t.Fatalf("group size must include siblings outside the page filter: %s", response.Body.String())
+	}
 	if response := archiveAdminGet(t, h, "/admin/images?ip=198.51.100.7&exclude_ip=203.0.113.24"); response.Code != 400 {
 		t.Fatalf("mixed IP filters accepted: %d", response.Code)
 	}
 	if response := archiveAdminGet(t, h, "/admin/images?exclude_ip="); response.Code != 400 {
 		t.Fatalf("empty IP accepted: %d", response.Code)
 	}
-	response := archiveAdminGet(t, h, "/admin/images/ips")
+	response = archiveAdminGet(t, h, "/admin/images/ips")
 	var ips struct {
 		Items     []archiveIPCount `json:"items"`
 		Truncated bool             `json:"truncated"`
@@ -100,6 +109,43 @@ func TestAdminArchiveFiltersAndOverview(t *testing.T) {
 	h.ServeHTTP(unauthorized, httptest.NewRequest(http.MethodGet, "/admin/images/ips", nil))
 	if unauthorized.Code != 401 {
 		t.Fatalf("IP options leaked: %d", unauthorized.Code)
+	}
+}
+
+func TestArchiveSummaryInvalidatedByInsertAndDelete(t *testing.T) {
+	h, err := NewManaged(ManagedConfig{AdminKey: testAdminKey, StatePath: filepath.Join(t.TempDir(), "keys.json")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	empty, err := h.archive.imageSummary()
+	if err != nil || empty.Count != 0 {
+		t.Fatalf("empty summary: %+v, %v", empty, err)
+	}
+	work := archiveWork{ID: "01234567890123456789012345678901", GroupID: "group", KeyID: "key", IP: "198.51.100.7", Completed: time.Now()}
+	if err := os.WriteFile(h.archive.path(work.ID, ".capture"), archiveTestPNG(color.White), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.archive.process(work); err != nil {
+		t.Fatal(err)
+	}
+	summary, err := h.archive.imageSummary()
+	if err != nil || summary == empty || summary.Count != 1 || summary.Bytes == 0 || summary.IPCount != 1 || summary.KeyCount != 1 || summary.GroupCount != 1 {
+		t.Fatalf("insert summary: %+v, %v", summary, err)
+	}
+	repeated, err := h.archive.imageSummary()
+	if err != nil || repeated != summary {
+		t.Fatal("unchanged archive recomputed its summary")
+	}
+	id := work.ID + "_00"
+	if err := h.archive.deleteImage(id, id+".png", id+".thumb.jpg"); err != nil {
+		t.Fatal(err)
+	}
+	deleted, err := h.archive.imageSummary()
+	if err != nil || deleted == summary || deleted.Count != 0 || deleted.Bytes != 0 || deleted.IPCount != 0 || deleted.KeyCount != 0 || deleted.GroupCount != 0 {
+		t.Fatalf("delete summary: %+v, %v", deleted, err)
+	}
+	if summary.Count != 1 {
+		t.Fatal("published summary was mutated")
 	}
 }
 

@@ -53,16 +53,17 @@ func (h *ManagedHandler) serveAdminImages(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if r.URL.Path == "/admin/images/stats" && r.Method == http.MethodGet {
-		var count, bytes, failures, pending int64
+		var failures, pending int64
 		var last, ever string
-		if err := h.db.db.QueryRow("SELECT COUNT(*),COALESCE(SUM(bytes),0) FROM images").Scan(&count, &bytes); err != nil {
+		summary, err := h.archive.imageSummary()
+		if err != nil {
 			http.Error(w, "archive unavailable", 500)
 			return
 		}
 		_ = h.db.db.QueryRow("SELECT COUNT(*) FROM archive_work").Scan(&pending)
 		_ = h.db.db.QueryRow("SELECT COALESCE((SELECT value FROM meta WHERE name='archive_failures'),'0'),COALESCE((SELECT value FROM meta WHERE name='archive_last_error'),'')").Scan(&failures, &last)
 		_ = h.db.db.QueryRow("SELECT COALESCE((SELECT value FROM meta WHERE name='archive_ever'),'0')").Scan(&ever)
-		jsonReply(w, 200, map[string]any{"count": count, "bytes": bytes, "failures": failures, "last_error": last, "pending": pending, "ever_archived": ever == "1" || count > 0})
+		jsonReply(w, 200, map[string]any{"count": summary.Count, "bytes": summary.Bytes, "failures": failures, "last_error": last, "pending": pending, "ever_archived": ever == "1" || summary.Count > 0})
 		return
 	}
 	if r.URL.Path == "/admin/images" && r.Method == http.MethodGet {
@@ -181,8 +182,8 @@ func (h *ManagedHandler) adminImageOverview(w http.ResponseWriter, r *http.Reque
 		http.Error(w, "invalid time range", http.StatusBadRequest)
 		return
 	}
-	var count, bytes, ipCount, keyCount, groupCount int64
-	if err := h.db.db.QueryRow("SELECT COUNT(*),COALESCE(SUM(bytes),0),COUNT(DISTINCT NULLIF(ip,'')),COUNT(DISTINCT key_id),COUNT(DISTINCT group_id) FROM images").Scan(&count, &bytes, &ipCount, &keyCount, &groupCount); err != nil {
+	summary, err := h.archive.imageSummary()
+	if err != nil {
 		http.Error(w, "archive unavailable", http.StatusInternalServerError)
 		return
 	}
@@ -207,30 +208,7 @@ func (h *ManagedHandler) adminImageOverview(w http.ResponseWriter, r *http.Reque
 		http.Error(w, "archive unavailable", http.StatusInternalServerError)
 		return
 	}
-	rows, err = h.db.db.Query("SELECT key_id,MAX(key_name),COUNT(*),COALESCE(SUM(bytes),0),COUNT(DISTINCT ip),MAX(created_at) FROM images GROUP BY key_id ORDER BY COUNT(*) DESC,key_id")
-	if err != nil {
-		http.Error(w, "archive unavailable", http.StatusInternalServerError)
-		return
-	}
-	keys := []archiveKeySummary{}
-	for rows.Next() {
-		var item archiveKeySummary
-		var latest int64
-		if err := rows.Scan(&item.KeyID, &item.KeyName, &item.Count, &item.Bytes, &item.IPCount, &latest); err != nil {
-			_ = rows.Close()
-			http.Error(w, "archive unavailable", http.StatusInternalServerError)
-			return
-		}
-		item.LatestAt = time.Unix(latest, 0).UTC()
-		keys = append(keys, item)
-	}
-	err = rows.Err()
-	_ = rows.Close()
-	if err != nil {
-		http.Error(w, "archive unavailable", http.StatusInternalServerError)
-		return
-	}
-	jsonReply(w, http.StatusOK, map[string]any{"count": count, "bytes": bytes, "ip_count": ipCount, "key_count": keyCount, "group_count": groupCount, "hours": hours, "keys": keys})
+	jsonReply(w, http.StatusOK, map[string]any{"count": summary.Count, "bytes": summary.Bytes, "ip_count": summary.IPCount, "key_count": summary.KeyCount, "group_count": summary.GroupCount, "hours": hours, "keys": summary.Keys})
 }
 
 func validImageID(id string) bool {
@@ -315,7 +293,7 @@ func (h *ManagedHandler) listAdminImages(w http.ResponseWriter, r *http.Request)
 		http.Error(w, "archive unavailable", 500)
 		return
 	}
-	rows, err := h.db.db.Query("SELECT id,group_id,(SELECT COUNT(*) FROM images AS sibling WHERE sibling.group_id=images.group_id),key_id,key_name,ip,created_at,bytes FROM images WHERE "+filter+" ORDER BY created_at DESC,id DESC LIMIT 24 OFFSET ?", append(args, (page-1)*24)...)
+	rows, err := h.db.db.Query("SELECT id,group_id,key_id,key_name,ip,created_at,bytes FROM images WHERE "+filter+" ORDER BY created_at DESC,id DESC LIMIT 24 OFFSET ?", append(args, (page-1)*24)...)
 	if err != nil {
 		http.Error(w, "archive unavailable", 500)
 		return
@@ -325,7 +303,7 @@ func (h *ManagedHandler) listAdminImages(w http.ResponseWriter, r *http.Request)
 	for rows.Next() {
 		var item archiveImage
 		var created int64
-		if err := rows.Scan(&item.ID, &item.GroupID, &item.GroupSize, &item.KeyID, &item.KeyName, &item.IP, &created, &item.Bytes); err != nil {
+		if err := rows.Scan(&item.ID, &item.GroupID, &item.KeyID, &item.KeyName, &item.IP, &created, &item.Bytes); err != nil {
 			http.Error(w, "archive unavailable", 500)
 			return
 		}
@@ -336,5 +314,45 @@ func (h *ManagedHandler) listAdminImages(w http.ResponseWriter, r *http.Request)
 		http.Error(w, "archive unavailable", 500)
 		return
 	}
+	// Close the page cursor before acquiring the single database connection again.
+	_ = rows.Close()
+	if err := h.archiveGroupSizes(items); err != nil {
+		http.Error(w, "archive unavailable", http.StatusInternalServerError)
+		return
+	}
 	jsonReply(w, 200, map[string]any{"items": items, "page": page, "page_size": 24, "total": total})
+}
+
+func (h *ManagedHandler) archiveGroupSizes(items []archiveImage) error {
+	groups := make(map[string]int)
+	var args []any
+	for _, item := range items {
+		if _, ok := groups[item.GroupID]; !ok {
+			groups[item.GroupID] = 0
+			args = append(args, item.GroupID)
+		}
+	}
+	if len(args) == 0 {
+		return nil
+	}
+	rows, err := h.db.db.Query("SELECT group_id,COUNT(*) FROM images WHERE group_id IN ("+strings.TrimSuffix(strings.Repeat("?,", len(args)), ",")+") GROUP BY group_id", args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var count int
+		if err := rows.Scan(&id, &count); err != nil {
+			return err
+		}
+		groups[id] = count
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for i := range items {
+		items[i].GroupSize = groups[items[i].GroupID]
+	}
+	return nil
 }
