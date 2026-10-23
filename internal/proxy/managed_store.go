@@ -118,7 +118,7 @@ func (s *keyStore) updateWithOpus(fn func([]clientKey, map[string]opusAccountSta
 		return err
 	}
 	if s.db != nil {
-		if err := s.db.replaceKeysAndOpus(next, accounts); err != nil {
+		if err := s.db.updateKeysAndOpus(s.keys, next, s.opusAccounts, accounts); err != nil {
 			return err
 		}
 		s.keys = next

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 
 	_ "modernc.org/sqlite"
 )
@@ -389,29 +390,79 @@ func putJSON(tx *sql.Tx, table, id string, value any) error {
 	return err
 }
 
-func (s *stateDB) replaceKeysAndOpus(keys []clientKey, accounts map[string]opusAccountState) error {
+type keyChanges struct {
+	upserts []clientKey
+	deleted []string
+}
+
+func changedKeys(before, after []clientKey) keyChanges {
+	previous := make(map[string]clientKey, len(before))
+	for _, key := range before {
+		previous[key.ID] = key
+	}
+	var changes keyChanges
+	for _, key := range after {
+		if old, ok := previous[key.ID]; !ok || !reflect.DeepEqual(old, key) {
+			changes.upserts = append(changes.upserts, key)
+		}
+		delete(previous, key.ID)
+	}
+	for id := range previous {
+		changes.deleted = append(changes.deleted, id)
+	}
+	return changes
+}
+
+func saveKeyChanges(tx *sql.Tx, changes keyChanges) error {
+	for _, id := range changes.deleted {
+		if _, err := tx.Exec("DELETE FROM keys WHERE id=?", id); err != nil {
+			return err
+		}
+	}
+	for _, key := range changes.upserts {
+		if err := putJSON(tx, "keys", key.ID, key); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *stateDB) updateKeysAndOpus(before, after []clientKey, previous, accounts map[string]opusAccountState) error {
+	changes := changedKeys(before, after)
+	upserts := make(map[string]opusAccountState)
+	var deleted []string
+	for id, account := range accounts {
+		if old, ok := previous[id]; !ok || old != account {
+			upserts[id] = account
+		}
+	}
+	for id := range previous {
+		if _, ok := accounts[id]; !ok {
+			deleted = append(deleted, id)
+		}
+	}
+	if len(changes.upserts)+len(changes.deleted)+len(upserts)+len(deleted) == 0 {
+		return nil
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec("DELETE FROM keys"); err != nil {
+	if err := saveKeyChanges(tx, changes); err != nil {
 		return err
 	}
-	for _, k := range keys {
-		if err := putJSON(tx, "keys", k.ID, k); err != nil {
+	for _, id := range deleted {
+		if _, err := tx.Exec("DELETE FROM opus_accounts WHERE account_id=?", id); err != nil {
 			return err
 		}
 	}
-	if _, err := tx.Exec("DELETE FROM opus_accounts"); err != nil {
-		return err
-	}
-	for id, account := range accounts {
+	for id, account := range upserts {
 		data, err := json.Marshal(account)
 		if err != nil {
 			return err
 		}
-		if _, err := tx.Exec("INSERT INTO opus_accounts(account_id,data) VALUES(?,?)", id, data); err != nil {
+		if _, err := tx.Exec("INSERT INTO opus_accounts(account_id,data) VALUES(?,?) ON CONFLICT(account_id) DO UPDATE SET data=excluded.data", id, data); err != nil {
 			return err
 		}
 	}
@@ -444,7 +495,7 @@ func (s *stateDB) saveSettings(value proxySettings) error {
 	return err
 }
 
-func (s *stateDB) saveSettingsAndKeys(value proxySettings, keys []clientKey) error {
+func (s *stateDB) saveSettingsAndKeys(value proxySettings, before, after []clientKey) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -457,10 +508,8 @@ func (s *stateDB) saveSettingsAndKeys(value proxySettings, keys []clientKey) err
 	if _, err := tx.Exec("UPDATE settings SET data=? WHERE id=1", data); err != nil {
 		return err
 	}
-	for _, key := range keys {
-		if err := putJSON(tx, "keys", key.ID, key); err != nil {
-			return err
-		}
+	if err := saveKeyChanges(tx, changedKeys(before, after)); err != nil {
+		return err
 	}
 	return tx.Commit()
 }
