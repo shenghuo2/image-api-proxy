@@ -38,6 +38,9 @@ type archiveManager struct {
 	dir  string
 	wake chan struct{}
 	mu   sync.Mutex
+
+	summaryMu sync.Mutex
+	summary   *archiveSummary
 }
 
 func newArchiveManager(db *stateDB, statePath string, settings *settingsStore) (*archiveManager, error) {
@@ -362,6 +365,9 @@ func (a *archiveManager) process(work archiveWork) (retErr error) {
 		return err
 	}
 	err = tx.Commit()
+	if err == nil {
+		a.invalidateSummary()
+	}
 	return err
 }
 
@@ -600,6 +606,7 @@ func (a *archiveManager) deleteImage(id, original, thumb string) error {
 	if _, err := a.db.db.Exec("DELETE FROM images WHERE id=?", id); err != nil {
 		return err
 	}
+	a.invalidateSummary()
 	_ = os.Remove(a.path(original, ""))
 	_ = os.Remove(a.path(thumb, ""))
 	return nil

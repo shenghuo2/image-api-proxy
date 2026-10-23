@@ -203,7 +203,7 @@ func TestVersionOneSQLiteUpgradePreservesArchiveAndAddsUsage(t *testing.T) {
 	}
 	var version, images int
 	var ever string
-	if err := upgraded.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 3 {
+	if err := upgraded.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != stateSchemaVersion {
 		t.Fatalf("schema version=%d err=%v", version, err)
 	}
 	if err := upgraded.db.QueryRow("SELECT COUNT(*) FROM images").Scan(&images); err != nil || images != 1 {
@@ -244,5 +244,30 @@ func TestVersionTwoSQLiteUpgradeAddsOpusLedger(t *testing.T) {
 	}
 	if err := checkStateSchema(upgraded.db, stateSchemaVersion); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestVersionThreeSQLiteUpgradeAddsArchiveFilterIndexes(t *testing.T) {
+	path := unversionedStateFixture(t, `{}`)
+	db, err := sql.Open("sqlite", path+".sqlite")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("PRAGMA user_version=3"); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+	upgraded, _, _, _, _, err := openFixtureState(t, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upgraded.db.Close()
+	for column, index := range map[string]string{"key_id": "images_key_created", "ip": "images_ip_created"} {
+		var id, parent, unused int
+		var plan string
+		err := upgraded.db.QueryRow("EXPLAIN QUERY PLAN SELECT id FROM images WHERE "+column+"=? ORDER BY created_at DESC,id DESC LIMIT 24", "filter").Scan(&id, &parent, &unused, &plan)
+		if err != nil || !strings.Contains(plan, index) {
+			t.Fatalf("archive filter %s does not use %s: plan=%s err=%v", column, index, plan, err)
+		}
 	}
 }

@@ -16,7 +16,7 @@ import (
 
 type stateDB struct{ db *sql.DB }
 
-const stateSchemaVersion = 3
+const stateSchemaVersion = 4
 
 var stateTables = []string{
 	"CREATE TABLE meta (name TEXT PRIMARY KEY, value TEXT NOT NULL)",
@@ -33,6 +33,8 @@ var stateTables = []string{
 var stateIndexes = []string{
 	"CREATE INDEX IF NOT EXISTS images_created ON images(created_at, id)",
 	"CREATE INDEX IF NOT EXISTS images_group ON images(group_id)",
+	"CREATE INDEX IF NOT EXISTS images_key_created ON images(key_id, created_at, id)",
+	"CREATE INDEX IF NOT EXISTS images_ip_created ON images(ip, created_at, id)",
 }
 
 var stateColumns = map[string][]string{
@@ -245,10 +247,10 @@ func openStateDB(path string, keys *keyStore, accounts *accountStore, settings *
 				if _, err := tx.Exec("UPDATE settings SET data=? WHERE id=1", data); err != nil {
 					return rollback(err)
 				}
-				for _, statement := range stateIndexes {
-					if _, err := tx.Exec(statement); err != nil {
-						return rollback(err)
-					}
+			}
+			for _, statement := range stateIndexes {
+				if _, err := tx.Exec(statement); err != nil {
+					return rollback(err)
 				}
 			}
 			if _, err := tx.Exec("CREATE TABLE IF NOT EXISTS usage_quarters (quarter_start INTEGER PRIMARY KEY, generations INTEGER NOT NULL, images INTEGER NOT NULL)"); err != nil {
