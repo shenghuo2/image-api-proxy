@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { Button } from '@astryxdesign/core/Button'
 import {
   ArrowRight, BarChart3, Check, Clock3, Copy, CreditCard,
@@ -12,8 +12,9 @@ import { LogsPage } from './LogsPage'
 import { UsageHeatmap } from './UsageHeatmap'
 import { NumberInput } from './NumberInput'
 import { useAutoRefresh } from './useAutoRefresh'
+import { DataState, type ResourceState } from './DataState'
+import { routeHref, useRoute, viewLabels, type UpdateParams, type View } from './navigation'
 
-type View = 'overview' | 'queue' | 'accounts' | 'keys' | 'usage' | 'archive' | 'logs' | 'settings'
 type DialogState =
   | { type: 'create' }
   | { type: 'edit'; key: ClientKey }
@@ -26,6 +27,15 @@ type DialogState =
   | { type: 'account-delete'; account: Account }
   | { type: 'charge-pending' }
   | null
+
+type DataResource = 'keys' | 'quota' | 'settings' | 'accounts' | 'archive'
+const dataResources: DataResource[] = ['keys', 'quota', 'settings', 'accounts', 'archive']
+const emptyDataStates = () => Object.fromEntries(dataResources.map((name) => [name, { ready: false, loading: false, error: null }])) as Record<DataResource, ResourceState>
+const zeroRequests = () => ({ keys: 0, quota: 0, settings: 0, accounts: 0, archive: 0 })
+
+function shouldRedirectAdminPath(currentPath: string) {
+  return new URL(apiAddress, window.location.href).origin === window.location.origin && window.location.pathname.replace(/\/$/, '') === currentPath
+}
 
 const sessionKey = 'novelai-proxy-admin-key'
 const number = new Intl.NumberFormat('zh-CN')
@@ -58,13 +68,14 @@ function Brand() {
 
 function Modal({ title, children, onClose, width = 'normal' }: { title: string; children: ReactNode; onClose: () => void; width?: 'normal' | 'wide' }) {
   const ref = useRef<HTMLDialogElement>(null)
+  const titleID = useId()
   useEffect(() => {
     const node = ref.current
     node?.showModal()
     return () => node?.close()
   }, [])
-  return <dialog ref={ref} className={`modal modal-${width}`} onCancel={(event) => { event.preventDefault(); onClose() }} onClick={(event) => { if (event.target === event.currentTarget) onClose() }}>
-    <div className="modal-head"><h2>{title}</h2><IconAction label="关闭" icon={<X size={18} />} onClick={onClose} /></div>
+  return <dialog ref={ref} aria-labelledby={titleID} className={`modal modal-${width}`} onCancel={(event) => { event.preventDefault(); onClose() }} onClick={(event) => { if (event.target === event.currentTarget) onClose() }}>
+    <div className="modal-head"><h2 id={titleID}>{title}</h2><IconAction label="关闭" icon={<X size={18} />} onClick={onClose} /></div>
     {children}
   </dialog>
 }
@@ -93,7 +104,7 @@ function Login({ onConnect, busy, error }: { onConnect: (key: string) => Promise
   </div>
 }
 
-function Sidebar({ view, setView, quota, showArchive, onLogout }: { view: View; setView: (view: View) => void; quota: AdminQuota | null; showArchive: boolean; onLogout: () => void }) {
+function Sidebar({ view, quota, showArchive, onLogout }: { view: View; quota: AdminQuota | null; showArchive: boolean; onLogout: () => void }) {
   const items: { id: View; label: string; icon: ReactNode }[] = [
     { id: 'overview', label: '概览', icon: <LayoutDashboard size={18} /> },
     { id: 'queue', label: '任务队列', icon: <ListOrdered size={18} /> },
@@ -108,7 +119,7 @@ function Sidebar({ view, setView, quota, showArchive, onLogout }: { view: View; 
     <Brand />
     <div className="side-label">工作区</div>
     <nav aria-label="主导航" className="side-nav">
-      {items.filter((item) => item.id !== 'archive' || showArchive).map((item) => <button type="button" key={item.id} className={view === item.id ? 'active' : ''} aria-current={view === item.id ? 'page' : undefined} title={item.label} aria-label={item.label} onClick={() => setView(item.id)}>{item.icon}<span>{item.label}</span></button>)}
+      {items.filter((item) => item.id !== 'archive' || showArchive).map((item) => <a href={routeHref(item.id)} key={item.id} className={view === item.id ? 'active' : ''} aria-current={view === item.id ? 'page' : undefined} title={item.label} aria-label={item.label}>{item.icon}<span>{item.label}</span></a>)}
     </nav>
     <div className="side-spacer" />
     <div className="side-account"><span className="status-dot" /> <span>{quota ? `${quota.account_quotas?.length ?? 1} 个服务账号` : '服务账户'}</span></div>
@@ -129,6 +140,7 @@ function QuotaBand({ quota, error, onRefresh, refreshing }: { quota: AdminQuota 
   return <section className="page-section quota-section">
     <div className="section-heading"><div><span className="eyebrow">UPSTREAM QUOTA</span><h2>官方账号额度</h2></div><Button label="刷新官方额度" variant="secondary" size="sm" icon={<RefreshCw size={15} />} onClick={onRefresh} isLoading={refreshing} /></div>
     {error && <div className="inline-alert" role="alert">{error}</div>}
+    {!quota && !error && <p role="status">正在读取官方额度…</p>}
     {quota && (quota.account_errors?.length ?? 0) > 0 && <div className="inline-alert" role="alert">{quota.account_errors?.map((item) => item.name).join('、')} 的官方额度暂不可用</div>}
     {quota && quota.unknown_balance_account_count > 0 && <div className="inline-alert">{quota.unknown_balance_account_count} 个中转站账号的实际余额不可查询；此处仅汇总官方账号。</div>}
     <div className="quota-grid">
@@ -155,21 +167,21 @@ function UsageBars({ keys, metric = 'formula', limit = 6 }: { keys: ClientKey[];
   return <div className="usage-bars">{ordered.map((key) => <div className="usage-bar-row" key={key.id}><div className="usage-bar-name"><span>{key.name}</span><small>{key.revoked ? '已撤销' : key.id.slice(0, 8)}</small></div><div className="usage-bar-track"><span className={`usage-fill ${metric}`} style={{ width: `${getValue(key) / maximum * 100}%` }} /></div><strong>{fmt(getValue(key))}</strong></div>)}</div>
 }
 
-function Overview({ keys, quota, quotaError, onRefreshQuota, refreshingQuota, setView, onCreate }: { keys: ClientKey[]; quota: AdminQuota | null; quotaError: string | null; onRefreshQuota: () => void; refreshingQuota: boolean; setView: (view: View) => void; onCreate: () => void }) {
+function Overview({ keysState, onRetryKeys, keys, quota, quotaError, onRefreshQuota, refreshingQuota, setView, onCreate }: { keysState: ResourceState; onRetryKeys: () => void; keys: ClientKey[]; quota: AdminQuota | null; quotaError: string | null; onRefreshQuota: () => void; refreshingQuota: boolean; setView: (view: View) => void; onCreate: () => void }) {
   const active = keys.filter((key) => !key.revoked).length
   const totalFormula = keys.reduce((sum, key) => sum + key.formula_anlas, 0)
   const totalGenerations = keys.reduce((sum, key) => sum + key.successful_generations, 0)
   const pending = keys.reduce((sum, key) => sum + key.pending_anlas + key.opus_pending_images, 0)
   return <>
     <div className="page-intro"><div><span className="eyebrow">DASHBOARD</span><h1>概览</h1><p>服务账户与分发密钥</p></div><Button label="签发密钥" variant="primary" icon={<Plus size={17} />} onClick={onCreate} /></div>
-    <div className="metric-grid">
+    <DataState state={keysState} label="密钥统计" onRetry={onRetryKeys}><div className="metric-grid">
       <Metric icon={<KeyRound size={18} />} label="有效密钥" value={fmt(active)} detail={`共 ${fmt(keys.length)} 把`} tone="blue" />
       <Metric icon={<Images size={18} />} label="成功生成" value={fmt(totalGenerations)} detail="所有密钥累计请求" tone="purple" />
       <Metric icon={<CreditCard size={18} />} label="公式参考点数" value={fmt(totalFormula)} detail="未扣除免费额度" tone="orange" />
       <Metric icon={<Clock3 size={18} />} label="待核对" value={fmt(pending)} detail="需核对的预留量" tone="green" />
-    </div>
+    </div></DataState>
     <QuotaBand quota={quota} error={quotaError} onRefresh={onRefreshQuota} refreshing={refreshingQuota} />
-    <section className="page-section overview-usage"><div className="section-heading"><div><span className="eyebrow">KEY CONSUMPTION</span><h2>密钥用量排行</h2></div><button className="text-link" type="button" onClick={() => setView('usage')}>查看全部 <ArrowRight size={16} /></button></div><UsageBars keys={keys} /></section>
+    {keysState.ready && <section className="page-section overview-usage"><div className="section-heading"><div><span className="eyebrow">KEY CONSUMPTION</span><h2>密钥用量排行</h2></div><button className="text-link" type="button" onClick={() => setView('usage')}>查看全部 <ArrowRight size={16} /></button></div><UsageBars keys={keys} /></section>}
   </>
 }
 
@@ -199,13 +211,20 @@ function KeyActions({ item, onEdit, onReconcile, onRevoke, onReveal, onRotate }:
   return <div className="row-actions">{item.key_revealable && <IconAction label={`查看 ${item.name} 的密钥`} icon={<Eye size={16} />} onClick={onReveal} />}<IconAction label={`轮换 ${item.name} 的密钥`} icon={<RotateCw size={16} />} onClick={onRotate} /><IconAction label={`编辑 ${item.name}`} icon={<Pencil size={16} />} onClick={onEdit} />{item.pending_anlas + item.opus_pending_images > 0 && <IconAction label={`核对 ${item.name}`} icon={<SlidersHorizontal size={16} />} onClick={onReconcile} />}<IconAction label={`撤销 ${item.name}`} icon={<Trash2 size={16} />} onClick={onRevoke} danger /></div>
 }
 
-function KeysPage({ keys, onCreate, onEdit, onReconcile, onRevoke, onReveal, onRotate }: { keys: ClientKey[]; onCreate: () => void; onEdit: (key: ClientKey) => void; onReconcile: (key: ClientKey) => void; onRevoke: (key: ClientKey) => void; onReveal: (key: ClientKey) => void; onRotate: (key: ClientKey) => void }) {
-  const [search, setSearch] = useState('')
-  const [filter, setFilter] = useState<'active' | 'all' | 'revoked'>('active')
+function KeysPage({ params, updateParams, keys, onCreate, onEdit, onReconcile, onRevoke, onReveal, onRotate }: { params: URLSearchParams; updateParams: UpdateParams; keys: ClientKey[]; onCreate: () => void; onEdit: (key: ClientKey) => void; onReconcile: (key: ClientKey) => void; onRevoke: (key: ClientKey) => void; onReveal: (key: ClientKey) => void; onRotate: (key: ClientKey) => void }) {
+  const search = params.get('q') ?? ''
+  const status = params.get('status')
+  const filter = status === 'all' || status === 'revoked' ? status : 'active'
+  const changeFilter = (name: string, value: string, replace = false) => {
+    const next = new URLSearchParams(params)
+    if (value) next.set(name, value)
+    else next.delete(name)
+    updateParams(next, replace)
+  }
   const visible = useMemo(() => keys.filter((item) => (filter === 'all' || (filter === 'active' ? !item.revoked : item.revoked)) && `${item.name} ${item.id}`.toLowerCase().includes(search.toLowerCase())).sort((a, b) => a.name.localeCompare(b.name, 'zh-CN')), [keys, search, filter])
   return <>
     <div className="page-intro"><div><span className="eyebrow">ACCESS CONTROL</span><h1>密钥管理</h1><p>{fmt(keys.filter((key) => !key.revoked).length)} 把有效密钥</p></div><Button label="签发密钥" variant="primary" icon={<Plus size={17} />} onClick={onCreate} /></div>
-    <section className="page-section key-section"><div className="section-heading key-heading"><div><h2>分发密钥</h2></div><div className="table-tools"><label className="search-field"><Search size={16} /><input aria-label="搜索密钥" placeholder="搜索名称或 ID" value={search} onChange={(event) => setSearch(event.target.value)} /></label><select aria-label="筛选密钥状态" value={filter} onChange={(event) => setFilter(event.target.value as typeof filter)}><option value="active">有效</option><option value="all">全部</option><option value="revoked">已撤销</option></select></div></div>
+    <section className="page-section key-section"><div className="section-heading key-heading"><div><h2>分发密钥</h2></div><div className="table-tools"><label className="search-field"><Search size={16} /><input aria-label="搜索密钥" placeholder="搜索名称或 ID" value={search} onChange={(event) => changeFilter('q', event.target.value, true)} /></label><select aria-label="筛选密钥状态" value={filter} onChange={(event) => changeFilter('status', event.target.value === 'active' ? '' : event.target.value)}><option value="active">有效</option><option value="all">全部</option><option value="revoked">已撤销</option></select></div></div>
       <div className="table-scroll"><table className="data-table key-table"><thead><tr><th>密钥</th><th>状态</th><th>订阅点数</th><th>付费购入点数</th><th>Opus 配额</th><th>成功生成</th><th>排队上限</th><th>待核对</th><th className="actions-head">操作</th></tr></thead><tbody>{visible.map((item) => <tr key={item.id}><td><KeyIdentity item={item} /></td><td><span className={`status-badge ${item.revoked ? 'revoked' : 'active'}`}>{item.revoked ? '已撤销' : '有效'}</span></td><td><div className="table-number">{fmt(item.fixed_anlas_spent)} <small>/ {fmtLimit(item.fixed_anlas_limit)}</small></div><div className="mini-track"><span className="blue" style={{ width: `${clampPercent(item.fixed_anlas_spent, item.fixed_anlas_limit)}%` }} /></div></td><td><div className="table-number">{fmt(item.purchased_anlas_spent)} <small>/ {fmtLimit(item.purchased_anlas_limit)}</small></div><div className="mini-track"><span className="orange" style={{ width: `${clampPercent(item.purchased_anlas_spent, item.purchased_anlas_limit)}%` }} /></div></td><td><div className="table-number" title={item.opus_limit_mode === 'percent' ? `累计已生成 ${fmt(item.opus_used_images)} 次` : undefined}>{fmt(opusShown(item))} <small>/ {opusLimit(item)}</small></div><div className="mini-track"><span className="purple" style={{ width: `${clampPercent(opusShown(item), item.opus_effective_limit_images)}%` }} /></div>{item.opus_limit_mode === 'percent' && <small>{item.opus_limit_percent}% 自动回充 · 累计 {fmt(committedOpus(item))}{item.opus_predicted ? ' · 含预测' : ''}</small>}</td><td><div className="table-number">{fmt(item.successful_generations)} <small>次</small></div><small>{fmt(item.successful_images)} 张图片</small></td><td>{fmtLimit(item.queue_limit)}</td><td>{fmt(item.pending_anlas + item.opus_pending_images)}</td><td><KeyActions item={item} onEdit={() => onEdit(item)} onReconcile={() => onReconcile(item)} onRevoke={() => onRevoke(item)} onReveal={() => onReveal(item)} onRotate={() => onRotate(item)} /></td></tr>)}</tbody></table></div>
       <div className="mobile-key-list">{visible.map((item) => <article className="mobile-key" key={item.id}><div className="mobile-key-head"><KeyIdentity item={item} /><span className={`status-badge ${item.revoked ? 'revoked' : 'active'}`}>{item.revoked ? '已撤销' : '有效'}</span></div><div className="mobile-key-stats"><span>订阅点数 <b>{fmt(item.fixed_anlas_spent)} / {fmtLimit(item.fixed_anlas_limit)}</b></span><span>付费购入点数 <b>{fmt(item.purchased_anlas_spent)} / {fmtLimit(item.purchased_anlas_limit)}</b></span><span>Opus {item.opus_limit_mode === 'percent' ? '当前可用' : '累计使用'} <b>{fmt(opusShown(item))} / {opusLimit(item)}</b></span><span>成功生成 <b>{fmt(item.successful_generations)} 次 · {fmt(item.successful_images)} 张</b></span><span>排队上限 <b>{fmtLimit(item.queue_limit)}</b></span><span>待核对 <b>{fmt(item.pending_anlas + item.opus_pending_images)}</b></span></div><KeyActions item={item} onEdit={() => onEdit(item)} onReconcile={() => onReconcile(item)} onRevoke={() => onRevoke(item)} onReveal={() => onReveal(item)} onRotate={() => onRotate(item)} /></article>)}</div>
       {!visible.length && <div className="empty-state">没有匹配的密钥</div>}
@@ -245,8 +264,8 @@ function SettingsPage({ settings, busy, onChange, onSaveAdminPath, onConfirmChar
     <section className="page-section settings-section"><div className="section-heading"><h2>管理页面入口</h2></div>
       <form className="admin-path-settings" onSubmit={(event) => { event.preventDefault(); if (validAdminPath) void onSaveAdminPath(adminPath) }}>
         <label htmlFor="admin-ui-path">访问路径</label>
-        <div className="admin-path-controls"><input id="admin-ui-path" value={adminPath} maxLength={128} spellCheck={false} autoCapitalize="off" autoComplete="off" disabled={!settings || busy} onChange={(event) => setAdminPath(event.target.value)} placeholder="/console" required /><button type="submit" disabled={!settings || busy || !validAdminPath || adminPath === settings.admin_ui_path}>保存并前往新地址</button></div>
-        <small>以 / 开头且不以 / 结尾，仅使用字母、数字、-、_ 和 /；不能占用 API 首段，管理 API 仍在 /admin/*。</small>
+        <div className="admin-path-controls"><input id="admin-ui-path" value={adminPath} maxLength={128} spellCheck={false} autoCapitalize="off" autoComplete="off" disabled={!settings || busy} onChange={(event) => setAdminPath(event.target.value)} placeholder="/console" required /><button type="submit" disabled={!settings || busy || !validAdminPath || adminPath === settings.admin_ui_path}>{settings && shouldRedirectAdminPath(settings.admin_ui_path) ? '保存并前往新地址' : '保存服务端入口'}</button></div>
+        <small>以 / 开头且不以 / 结尾，仅使用字母、数字、-、_ 和 /；不能占用 API 首段，管理 API 仍在 /admin/*。{settings && !shouldRedirectAdminPath(settings.admin_ui_path) && '当前独立部署的前端地址不变。'}</small>
       </form>
     </section>
     <section className="page-section settings-section"><div className="section-heading"><h2>生成权限</h2></div>
@@ -336,26 +355,28 @@ function AccountForm({ existing, accounts, busy, error, onSave, onClose }: { exi
 
 export function App() {
   const [adminKey, setAdminKey] = useState(() => sessionStorage.getItem(sessionKey) || '')
-  const [view, setView] = useState<View>('overview')
+  const { view, params, navigate: setView, updateParams } = useRoute()
   const [keys, setKeys] = useState<ClientKey[]>([])
   const [accounts, setAccounts] = useState<Account[]>([])
   const [quota, setQuota] = useState<AdminQuota | null>(null)
   const [settings, setSettings] = useState<AdminSettings | null>(null)
   const [archiveStats, setArchiveStats] = useState<ArchiveStats | null>(null)
-  const [quotaError, setQuotaError] = useState<string | null>(null)
+  const [dataStates, setDataStates] = useState(emptyDataStates)
+  const quotaError = dataStates.quota.error
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
-  const [loading, setLoading] = useState(false)
+  const loading = Object.values(dataStates).some((state) => state.loading)
   const [refreshingQuota, setRefreshingQuota] = useState(false)
   const [updatedAt, setUpdatedAt] = useState<Date | null>(null)
   const [dialog, setDialog] = useState<DialogState>(null)
-  const [copied, setCopied] = useState(false)
+  const [notice, setNotice] = useState('')
   const loadNumber = useRef(0)
-  const loadsInFlight = useRef(0)
+  const resourceNumber = useRef(zeroRequests())
+  const loadsInFlight = useRef(zeroRequests())
 
   const logout = useCallback(() => {
     ++loadNumber.current
-    setLoading(false)
+    setDataStates(emptyDataStates())
     sessionStorage.removeItem(sessionKey)
     setAdminKey('')
     setKeys([])
@@ -365,44 +386,52 @@ export function App() {
     setArchiveStats(null)
     setError(null)
     setDialog(null)
+    setNotice('')
   }, [])
 
-  const load = useCallback(async (key: string, background = false) => {
-    if (background && loadsInFlight.current > 0) return
-    const request = ++loadNumber.current
-    ++loadsInFlight.current
-    if (!background) setLoading(true)
-    const [keyResult, quotaResult, settingsResult, accountResult, archiveResult] = await Promise.allSettled([api.keys(key), api.quota(key), api.settings(key), api.accounts(key), api.imageStats(key)])
-    --loadsInFlight.current
-    if (request !== loadNumber.current) return
-    const authFailure = [keyResult, quotaResult, settingsResult, accountResult, archiveResult].some((result) => result.status === 'rejected' && result.reason instanceof ApiError && result.reason.status === 401)
-    if (authFailure) { setLoading(false); logout(); return }
-    if (keyResult.status === 'rejected') {
-      if (!background) setError(describeError(keyResult.reason))
-    } else {
-      setKeys(keyResult.value)
-      if (!background) setError(null)
-      setUpdatedAt(new Date())
+  const load = useCallback(async (key: string, background = false, requested = dataResources) => {
+    const epoch = loadNumber.current
+    const resource = async <T,>(name: DataResource, fetchValue: () => Promise<T>, apply: (value: T) => void) => {
+      if (!requested.includes(name) || (background && loadsInFlight.current[name] > 0)) return
+      const request = ++resourceNumber.current[name]
+      ++loadsInFlight.current[name]
+      setDataStates((current) => ({ ...current, [name]: { ...current[name], loading: true } }))
+      const isCurrent = () => epoch === loadNumber.current && request === resourceNumber.current[name]
+      try {
+        const value = await fetchValue()
+        if (!isCurrent()) return
+        apply(value)
+        setDataStates((current) => ({ ...current, [name]: { ready: true, loading: false, error: null } }))
+        setUpdatedAt(new Date())
+      } catch (cause) {
+        if (!isCurrent()) return
+        if (cause instanceof ApiError && cause.status === 401) { logout(); return }
+        setDataStates((current) => ({ ...current, [name]: { ...current[name], loading: false, error: describeError(cause) } }))
+      } finally {
+        --loadsInFlight.current[name]
+      }
     }
-    if (quotaResult.status === 'fulfilled') {
-      setQuota(quotaResult.value)
-      setQuotaError(null)
-    } else {
-      setQuotaError(describeError(quotaResult.reason))
-    }
-    if (settingsResult.status === 'fulfilled') setSettings(settingsResult.value)
-    else if (!background) setError(describeError(settingsResult.reason))
-    if (accountResult.status === 'fulfilled') setAccounts(accountResult.value)
-    else if (!background) setError(describeError(accountResult.reason))
-    if (archiveResult.status === 'fulfilled') setArchiveStats(archiveResult.value)
-    setLoading(false)
+    await Promise.all([
+      resource('keys', () => api.keys(key), setKeys),
+      resource('quota', () => api.quota(key), setQuota),
+      resource('settings', () => api.settings(key), setSettings),
+      resource('accounts', () => api.accounts(key), setAccounts),
+      resource('archive', () => api.imageStats(key), setArchiveStats),
+    ])
   }, [logout])
 
   useEffect(() => { if (adminKey) void load(adminKey) }, [adminKey, load])
   const refreshData = useCallback(() => load(adminKey, true), [adminKey, load])
   useAutoRefresh(refreshData, Boolean(adminKey) && !busy && !refreshingQuota, 5000, false)
   const showArchive = settings?.archive_enabled !== false || archiveStats === null || archiveStats.ever_archived || archiveStats.count > 0 || archiveStats.pending > 0
-  useEffect(() => { if (!showArchive && view === 'archive') setView('usage') }, [showArchive, view])
+  useEffect(() => { if (!showArchive && view === 'archive') setView('usage') }, [showArchive, view, setView])
+  useEffect(() => {
+    if (!adminKey) return
+    document.title = `${viewLabels[view]} · NovelAI Proxy`
+    document.getElementById('main-content')?.focus({ preventScroll: true })
+    setDialog(null)
+    setNotice('')
+  }, [view, adminKey])
 
   const connect = async (key: string) => {
     setBusy(true)
@@ -411,6 +440,7 @@ export function App() {
       const list = await api.keys(key)
       sessionStorage.setItem(sessionKey, key)
       setKeys(list)
+      setDataStates((current) => ({ ...current, keys: { ready: true, loading: false, error: null } }))
       setAdminKey(key)
     } catch (cause) {
       setError(describeError(cause))
@@ -419,19 +449,34 @@ export function App() {
     }
   }
 
-  const mutate = async (work: () => Promise<void>) => {
-    ++loadNumber.current
-    setLoading(false)
+  const mutate = async (work: () => Promise<void>, invalidateData = true) => {
+    if (invalidateData) {
+      ++loadNumber.current
+      setDataStates((current) => Object.fromEntries(dataResources.map((name) => [name, { ...current[name], loading: false }])) as Record<DataResource, ResourceState>)
+    }
     setBusy(true)
     setError(null)
-    try { await work() } catch (cause) { setError(describeError(cause)) } finally { setBusy(false) }
+    try { await work() } catch (cause) { if (cause instanceof ApiError && cause.status === 401) logout(); else setError(describeError(cause)) } finally { setBusy(false) }
   }
 
   const refreshQuota = async () => {
-    ++loadNumber.current
-    setLoading(false)
+    const request = ++resourceNumber.current.quota
+    const epoch = loadNumber.current
     setRefreshingQuota(true)
-    try { setQuota(await api.refreshQuota(adminKey)); setQuotaError(null) } catch (cause) { setQuotaError(describeError(cause)) } finally { setRefreshingQuota(false) }
+    ++loadsInFlight.current.quota
+    try {
+      const value = await api.refreshQuota(adminKey)
+      if (request !== resourceNumber.current.quota || epoch !== loadNumber.current) return
+      setQuota(value)
+      setDataStates((current) => ({ ...current, quota: { ready: true, loading: false, error: null } }))
+    } catch (cause) {
+      if (request !== resourceNumber.current.quota || epoch !== loadNumber.current) return
+      if (cause instanceof ApiError && cause.status === 401) logout()
+      else setDataStates((current) => ({ ...current, quota: { ...current.quota, loading: false, error: describeError(cause) } }))
+    } finally {
+      --loadsInFlight.current.quota
+      setRefreshingQuota(false)
+    }
   }
 
   const changeSettings = (changes: Partial<AdminSettings>) => mutate(async () => {
@@ -448,12 +493,15 @@ export function App() {
   })
 
   const changeAdminPath = async (path: string) => {
+    ++loadNumber.current
+    setDataStates((current) => Object.fromEntries(dataResources.map((name) => [name, { ...current[name], loading: false }])) as Record<DataResource, ResourceState>)
     setBusy(true)
     setError(null)
     try {
       const next = await api.updateSettings(adminKey, { admin_ui_path: path })
       setSettings(next)
-      window.location.assign(`${next.admin_ui_path}/`)
+      if (settings && shouldRedirectAdminPath(settings.admin_ui_path)) window.location.assign(`${next.admin_ui_path}/${window.location.hash}`)
+      else setNotice('服务端管理入口已更新。当前前端地址无需更改。')
     } catch (cause) {
       setError(describeError(cause))
     } finally {
@@ -462,6 +510,7 @@ export function App() {
   }
 
   const startCreateKey = () => {
+    if (!dataStates.accounts.ready) { setError('请先等待账号列表加载完成，或重试加载账号。'); return }
     if (accounts.some((account) => account.enabled)) setDialog({ type: 'create' })
     else setView('accounts')
   }
@@ -492,7 +541,6 @@ export function App() {
     } else {
       const result = await api.createKey(adminKey, policy)
       setDialog({ type: 'reveal', key: result.key, name: result.client.name })
-      setCopied(false)
       await load(adminKey)
     }
   })
@@ -506,15 +554,13 @@ export function App() {
   const rotate = (key: ClientKey) => mutate(async () => {
     const result = await api.rotateKey(adminKey, key.id)
     setDialog({ type: 'reveal', key: result.key, name: result.client.name })
-    setCopied(false)
     await load(adminKey)
   })
 
   const reveal = (key: ClientKey) => mutate(async () => {
     const result = await api.revealKey(adminKey, key.id)
-    setCopied(false)
     setDialog({ type: 'reveal', key: result.key, name: key.name })
-  })
+  }, false)
 
   const reconcile = (key: ClientKey, charged: number, opus: number, byAccount?: Record<string, number>) => mutate(async () => {
     await api.reconcile(adminKey, key.id, charged, opus, byAccount)
@@ -525,19 +571,22 @@ export function App() {
   if (!adminKey) return <Login onConnect={connect} busy={busy} error={error} />
 
   return <div className="app-shell">
-    <Sidebar view={view} setView={setView} quota={quota} showArchive={showArchive} onLogout={logout} />
+    <a className="skip-link" href="#main-content" onClick={(event) => { event.preventDefault(); document.getElementById('main-content')?.focus() }}>跳到主要内容</a>
+    <Sidebar view={view} quota={quota} showArchive={showArchive} onLogout={logout} />
     <div className="main-shell">
-      <header className="topbar"><div className="breadcrumb">工作区 <span>/</span> {view === 'overview' ? '概览' : view === 'queue' ? '任务队列' : view === 'accounts' ? '账号管理' : view === 'keys' ? '密钥管理' : view === 'usage' ? '用量统计' : view === 'archive' ? '生成图库' : view === 'logs' ? '请求日志' : '配置'}</div><div className="topbar-right"><span className="topbar-time">{updatedAt ? `同步于 ${updatedAt.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}` : '正在连接'}</span><IconAction label="刷新面板数据" icon={<RefreshCw size={17} className={loading ? 'spin' : ''} />} onClick={() => void load(adminKey)} disabled={loading} /><span className="topbar-separator" /><span className="admin-chip"><ShieldCheck size={15} /> 管理员</span></div></header>
-      <main className="content">
+      <header className="topbar"><div className="breadcrumb">工作区 <span>/</span> {viewLabels[view]}</div><div className="topbar-right"><span className="topbar-time">{updatedAt ? `同步于 ${updatedAt.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}` : '正在连接'}</span><IconAction label="刷新面板数据" icon={<RefreshCw size={17} className={loading ? 'spin' : ''} />} onClick={() => void load(adminKey)} disabled={loading} /><span className="topbar-separator" /><span className="admin-chip"><ShieldCheck size={15} /> 管理员</span></div></header>
+      <main id="main-content" tabIndex={-1} className="content">
         {error && <div className="inline-alert page-alert" role="alert">{error}<button type="button" onClick={() => setError(null)} aria-label="关闭错误"><X size={16} /></button></div>}
-        {view === 'overview' && <Overview keys={keys} quota={quota} quotaError={quotaError} onRefreshQuota={() => void refreshQuota()} refreshingQuota={refreshingQuota} setView={setView} onCreate={startCreateKey} />}
+        {notice && <p role="status">{notice}</p>}
+        {view === 'accounts' && quotaError && <div className="inline-alert" role="alert">额度加载失败：{quotaError}</div>}
+        {view === 'overview' && <Overview keysState={dataStates.keys} onRetryKeys={() => void load(adminKey, false, ['keys'])} keys={keys} quota={quota} quotaError={quotaError} onRefreshQuota={() => void refreshQuota()} refreshingQuota={refreshingQuota} setView={setView} onCreate={startCreateKey} />}
         {view === 'queue' && <QueuePage adminKey={adminKey} keys={keys} onAuthFailure={logout} />}
-        {view === 'accounts' && <AccountsPage accounts={accounts} keys={keys} quota={quota} busy={busy} onCreate={() => setDialog({ type: 'account-create' })} onEdit={(account) => setDialog({ type: 'account-edit', account })} onDelete={(account) => setDialog({ type: 'account-delete', account })} onRefresh={(account) => void refreshAccount(account)} />}
-        {view === 'keys' && <KeysPage keys={keys} onCreate={startCreateKey} onEdit={(key) => setDialog({ type: 'edit', key })} onReconcile={(key) => setDialog({ type: 'reconcile', key })} onRevoke={(key) => setDialog({ type: 'revoke', key })} onReveal={(key) => void reveal(key)} onRotate={(key) => setDialog({ type: 'rotate', key })} />}
-        {view === 'usage' && <UsagePage keys={keys} adminKey={adminKey} />}
-        {view === 'archive' && showArchive && <ArchivePage adminKey={adminKey} keys={keys} onStatsChange={setArchiveStats} />}
-        {view === 'logs' && <LogsPage adminKey={adminKey} keys={keys} accounts={accounts} onAuthFailure={logout} />}
-        {view === 'settings' && <SettingsPage settings={settings} busy={busy} onChange={(changes) => void changeSettings(changes)} onSaveAdminPath={changeAdminPath} onConfirmChargePending={() => { setError(null); setDialog({ type: 'charge-pending' }) }} />}
+        {view === 'accounts' && <DataState label="账号" state={dataStates.accounts} onRetry={() => void load(adminKey, false, ['accounts'])}><AccountsPage accounts={accounts} keys={keys} quota={quota} busy={busy || !dataStates.keys.ready} onCreate={() => setDialog({ type: 'account-create' })} onEdit={(account) => setDialog({ type: 'account-edit', account })} onDelete={(account) => setDialog({ type: 'account-delete', account })} onRefresh={(account) => void refreshAccount(account)} /></DataState>}
+        {view === 'keys' && <DataState label="密钥" state={dataStates.keys} onRetry={() => void load(adminKey, false, ['keys'])}><KeysPage params={params} updateParams={updateParams} keys={keys} onCreate={startCreateKey} onEdit={(key) => setDialog({ type: 'edit', key })} onReconcile={(key) => setDialog({ type: 'reconcile', key })} onRevoke={(key) => setDialog({ type: 'revoke', key })} onReveal={(key) => void reveal(key)} onRotate={(key) => setDialog({ type: 'rotate', key })} /></DataState>}
+        {view === 'usage' && <DataState label="用量统计" state={dataStates.keys} onRetry={() => void load(adminKey, false, ['keys'])}><UsagePage keys={keys} adminKey={adminKey} /></DataState>}
+        {view === 'archive' && showArchive && <ArchivePage params={params} updateParams={updateParams} adminKey={adminKey} keys={keys} onStatsChange={setArchiveStats} />}
+        {view === 'logs' && <LogsPage params={params} updateParams={updateParams} adminKey={adminKey} keys={keys} accounts={accounts} onAuthFailure={logout} />}
+        {view === 'settings' && <DataState label="配置" state={dataStates.settings} onRetry={() => void load(adminKey, false, ['settings'])}><SettingsPage settings={settings} busy={busy} onChange={(changes) => void changeSettings(changes)} onSaveAdminPath={changeAdminPath} onConfirmChargePending={() => { setError(null); setDialog({ type: 'charge-pending' }) }} /></DataState>}
       </main>
     </div>
     {(dialog?.type === 'create' || dialog?.type === 'edit') && <Modal title={dialog.type === 'create' ? '签发密钥' : `编辑 ${dialog.key.name}`} onClose={() => setDialog(null)}><KeyForm existing={dialog.type === 'edit' ? dialog.key : undefined} accounts={accounts} multiImageAvailable={settings?.allow_multi_image ?? false} busy={busy} error={error} onSave={savePolicy} onClose={() => setDialog(null)} /></Modal>}
@@ -547,8 +596,21 @@ export function App() {
     {dialog?.type === 'rotate' && <Modal title="轮换密钥" onClose={() => setDialog(null)}><div className="modal-body"><p>确认轮换 <strong>{dialog.key.name}</strong>？旧密钥会立即失效；额度和累计用量保留。</p><div className="modal-actions"><Button label="取消" variant="secondary" onClick={() => setDialog(null)} /><Button label="轮换密钥" variant="primary" isLoading={busy} onClick={() => void rotate(dialog.key)} /></div></div></Modal>}
     {dialog?.type === 'reconcile' && <ReconcileModal item={dialog.key} accounts={accounts} busy={busy} error={error} onClose={() => setDialog(null)} onSave={(charged, opus, byAccount) => reconcile(dialog.key, charged, opus, byAccount)} />}
     {dialog?.type === 'charge-pending' && <Modal title="确认全部计费" onClose={() => { if (!busy) setDialog(null) }}><div className="modal-body"><p>开启后，所有密钥已有的待核对 Anlas 和 Opus 预留将立即提交为本地计费，之后未确认的请求也会按预留计费。</p><p><strong>已提交的待核对状态无法恢复，关闭此设置也不能撤销。</strong>如需核实实际扣费，请先在密钥管理中逐项核对。</p>{error && <div className="form-error" role="alert">{error}</div>}<div className="modal-actions"><Button label="取消" variant="secondary" isDisabled={busy} onClick={() => setDialog(null)} /><Button label="确认全部计费并开启" variant="destructive" isLoading={busy} onClick={() => void changeSettings({ charge_pending_as_spent: true })} /></div></div></Modal>}
-    {dialog?.type === 'reveal' && <Modal title="客户端密钥" onClose={() => setDialog(null)}><div className="modal-body"><p><strong>{dialog.name}</strong> 的客户端密钥</p><div className="secret-line"><code>{dialog.key}</code><IconAction label={copied ? '已复制' : '复制密钥'} icon={copied ? <Check size={17} /> : <Copy size={17} />} onClick={() => { void navigator.clipboard.writeText(dialog.key).then(() => setCopied(true)).catch(() => setError('复制失败，请手动选择密钥。')) }} /></div><div className="modal-actions"><Button label="完成" variant="primary" onClick={() => setDialog(null)} /></div></div></Modal>}
+    {dialog?.type === 'reveal' && <SecretDialog secret={dialog.key} name={dialog.name} onClose={() => setDialog(null)} />}
   </div>
+}
+
+function SecretDialog({ secret, name, onClose }: { secret: string; name: string; onClose: () => void }) {
+  const [copied, setCopied] = useState(false)
+  const [error, setError] = useState('')
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(secret)
+      setCopied(true)
+      setError('')
+    } catch { setError('复制失败，请手动选择密钥。') }
+  }
+  return <Modal title="客户端密钥" onClose={onClose}><div className="modal-body"><p><strong>{name}</strong> 的客户端密钥</p><div className="secret-line"><code>{secret}</code><IconAction label={copied ? '已复制' : '复制密钥'} icon={copied ? <Check size={17} /> : <Copy size={17} />} onClick={() => void copy()} /></div>{error && <p className="form-error" role="alert">{error}</p>}<div className="modal-actions"><Button label="完成" variant="primary" onClick={onClose} /></div></div></Modal>
 }
 
 function ReconcileModal({ item, accounts, busy, error, onSave, onClose }: { item: ClientKey; accounts: Account[]; busy: boolean; error: string | null; onSave: (charged: number, opus: number, byAccount?: Record<string, number>) => Promise<void>; onClose: () => void }) {

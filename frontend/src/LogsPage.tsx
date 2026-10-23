@@ -1,12 +1,26 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { Button } from '@astryxdesign/core/Button'
 import { Dialog } from '@astryxdesign/core/Dialog'
 import { Copy, Download, Eye, RefreshCw, Trash2, X } from 'lucide-react'
 import { api, ApiError, type Account, type ClientKey, type RequestLog, type RequestLogList, type RequestLogStats } from './api'
 import { useAutoRefresh } from './useAutoRefresh'
+import type { UpdateParams } from './navigation'
 
 type Filters = { key: string; account: string; route: string; status: string; query: string; from: string; to: string; errors: boolean }
-const emptyFilters: Filters = { key: '', account: '', route: '', status: '', query: '', from: '', to: '', errors: true }
+const emptyFilters: Filters = { key: '', account: '', route: '', status: '', query: '', from: '', to: '', errors: false }
+const filterNames = { key: 'key_id', account: 'account_id', route: 'route', status: 'status', query: 'q', from: 'from', to: 'to' } as const
+function readFilters(params: URLSearchParams): Filters {
+  const filters = { ...emptyFilters, errors: params.get('errors_only') === 'true' }
+  for (const [name, param] of Object.entries(filterNames)) filters[name as keyof typeof filterNames] = params.get(param) ?? ''
+  for (const name of ['from', 'to'] as const) if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?$/.test(filters[name]) || !Number.isFinite(new Date(filters[name]).getTime())) filters[name] = ''
+  return filters
+}
+function filterParams(filters: Filters) {
+  const params = new URLSearchParams()
+  for (const [name, param] of Object.entries(filterNames)) if (filters[name as keyof typeof filterNames]) params.set(param, filters[name as keyof typeof filterNames])
+  if (filters.errors) params.set('errors_only', 'true')
+  return params
+}
 const outcomeNames: Record<string, string> = { success: '成功', rejected: '拒绝', uncertain: '结果未确认' }
 const billingNames: Record<string, string> = { not_reserved: '未预留', pending: '待核对', charged: '计入预算', charged_uncertain: '未确认 · 已计费', refunded: '已退还预留', accounting_failed: '记账失败' }
 const sourceNames: Record<string, string> = { proxy: '代理', upstream: '上游', accounting: '记账' }
@@ -59,15 +73,16 @@ function LogDetails({ entry, onClose }: { entry: RequestLog; onClose: () => void
   </Dialog>
 }
 
-export function LogsPage({ adminKey, keys, accounts, onAuthFailure }: { adminKey: string; keys: ClientKey[]; accounts: Account[]; onAuthFailure: () => void }) {
-  const [draft, setDraft] = useState<Filters>(emptyFilters)
-  const [filters, setFilters] = useState<Filters>(emptyFilters)
+export function LogsPage({ params, updateParams, adminKey, keys, accounts, onAuthFailure }: { params: URLSearchParams; updateParams: UpdateParams; adminKey: string; keys: ClientKey[]; accounts: Account[]; onAuthFailure: () => void }) {
+  const filters = useMemo(() => readFilters(params), [params])
+  const [draft, setDraft] = useState(filters)
   const [cursors, setCursors] = useState<string[]>([''])
   const [page, setPage] = useState(0)
   const [list, setList] = useState<RequestLogList | null>(null)
   const [stats, setStats] = useState<RequestLogStats | null>(null)
   const [selected, setSelected] = useState<RequestLog | null>(null)
   const [error, setError] = useState('')
+  const [statsError, setStatsError] = useState('')
   const [loading, setLoading] = useState(false)
   const [clearing, setClearing] = useState(false)
   const requestNumber = useRef(0)
@@ -85,13 +100,26 @@ export function LogsPage({ adminKey, keys, accounts, onAuthFailure }: { adminKey
       for (const [name, value] of [['key_id', filters.key], ['account_id', filters.account], ['route', filters.route], ['status', filters.status], ['q', filters.query]]) if (value) params.set(name, value)
       if (filters.from) params.set('from', new Date(filters.from).toISOString())
       if (filters.to) params.set('to', new Date(filters.to).toISOString())
-      const [logs, info] = await Promise.allSettled([api.logs(adminKey, params), api.logStats(adminKey)])
-      if (request !== requestNumber.current) return
-      if ([logs, info].some((item) => item.status === 'rejected' && item.reason instanceof ApiError && item.reason.status === 401)) { onAuthFailure(); return }
-      if (info.status === 'fulfilled') setStats(info.value)
-      if (logs.status === 'rejected') throw logs.reason
-      setList(logs.value)
-      setError('')
+      await Promise.all([
+        api.logs(adminKey, params).then((logs) => {
+          if (request !== requestNumber.current) return
+          setList(logs)
+          setError('')
+        }).catch((cause) => {
+          if (request !== requestNumber.current) return
+          if (cause instanceof ApiError && cause.status === 401) onAuthFailure()
+          else setError(cause instanceof Error ? cause.message : '日志加载失败')
+        }),
+        api.logStats(adminKey).then((info) => {
+          if (request !== requestNumber.current) return
+          setStats(info)
+          setStatsError('')
+        }).catch((cause) => {
+          if (request !== requestNumber.current) return
+          if (cause instanceof ApiError && cause.status === 401) onAuthFailure()
+          else setStatsError(cause instanceof Error ? cause.message : '日志保留策略加载失败')
+        }),
+      ])
     } catch (cause) {
       if (request === requestNumber.current) setError(cause instanceof Error ? cause.message : '日志加载失败')
     } finally {
@@ -99,6 +127,14 @@ export function LogsPage({ adminKey, keys, accounts, onAuthFailure }: { adminKey
       if (request === requestNumber.current) setLoading(false)
     }
   }, [adminKey, cursor, filters, onAuthFailure])
+
+  useEffect(() => {
+    setDraft(filters)
+    setError('')
+    setPage(0)
+    setCursors([''])
+    setList(null)
+  }, [filters])
 
   useEffect(() => { void load(); return () => { ++requestNumber.current } }, [load])
   const refresh = useCallback(() => load(true), [load])
@@ -109,8 +145,10 @@ export function LogsPage({ adminKey, keys, accounts, onAuthFailure }: { adminKey
     if (draft.from && draft.to && new Date(draft.from) > new Date(draft.to)) { setError('结束时间不能早于开始时间'); return }
     setPage(0)
     setCursors([''])
-    setFilters({ ...draft })
+    updateParams(filterParams(draft))
   }
+  const reset = () => { setDraft(emptyFilters); updateParams(new URLSearchParams()); setPage(0); setCursors(['']) }
+  const hasFilters = Object.values(filters).some(Boolean)
   const clear = async () => {
     setClearing(true)
     try { await api.clearLogs(adminKey); setPage(0); setCursors(['']); setList({ items: [] }); await load() }
@@ -119,7 +157,8 @@ export function LogsPage({ adminKey, keys, accounts, onAuthFailure }: { adminKey
   }
   return <>
     <div className="page-intro"><div><span className="eyebrow">REQUEST LOGS</span><h1>请求日志</h1><p>查看参数、账号、错误来源和预算处理；详情可直接复制用于排查。</p></div><Button label="刷新日志" variant="secondary" icon={<RefreshCw size={17} />} isLoading={loading} onClick={() => { setPage(0); setCursors(['']); if (page === 0) void load() }} /></div>
-    <section className="page-section"><div className="log-storage"><span>{stats ? `${(stats.bytes / 1048576).toFixed(2)} / ${(stats.max_bytes / 1048576).toFixed(0)} MiB · ${stats.retention_days === -1 ? '不限日期' : `保留 ${stats.retention_days} 天`} · ${stats.enabled ? '记录已开启' : '记录已关闭'}` : '正在加载保留策略…'}</span><div><Button label="导出当前页" variant="secondary" size="sm" icon={<Download size={15} />} isDisabled={!list?.items.length} onClick={() => exportLogs(list?.items ?? [])} /><Button label="清空日志" variant="secondary" size="sm" icon={<Trash2 size={15} />} isLoading={clearing} onClick={() => { if (window.confirm('清空全部请求日志？此操作无法恢复，用量统计不会受影响。')) void clear() }} /></div></div>
+    <section className="page-section"><div className="log-storage"><span>{stats ? `${(stats.bytes / 1048576).toFixed(2)} / ${(stats.max_bytes / 1048576).toFixed(0)} MiB · ${stats.retention_days === -1 ? '不限日期' : `保留 ${stats.retention_days} 天`} · ${stats.enabled ? '记录已开启' : '记录已关闭'}` : statsError ? '保留策略暂不可用' : '正在加载保留策略…'}</span><div><Button label="导出当前页" variant="secondary" size="sm" icon={<Download size={15} />} isDisabled={!list?.items.length} onClick={() => exportLogs(list?.items ?? [])} /><Button label="清空日志" variant="secondary" size="sm" icon={<Trash2 size={15} />} isLoading={clearing} onClick={() => { if (window.confirm('清空全部请求日志？此操作无法恢复，用量统计不会受影响。')) void clear() }} /></div></div>
+      {statsError && <p className="form-error" role="alert">保留策略加载失败：{statsError}</p>}
       {stats?.last_error && <p className="form-error" role="alert">日志写入或清理失败（{stats.failures} 次）：{stats.last_error}</p>}
       <form className="log-filters" onSubmit={apply}>
         <label>密钥<select value={draft.key} onChange={(event) => setDraft({ ...draft, key: event.target.value })}><option value="">全部密钥</option>{keys.map((key) => <option key={key.id} value={key.id}>{key.name}</option>)}</select></label>
@@ -129,10 +168,11 @@ export function LogsPage({ adminKey, keys, accounts, onAuthFailure }: { adminKey
         <label>错误、模型或请求 ID<input value={draft.query} maxLength={200} placeholder="例如 Required: 18" onChange={(event) => setDraft({ ...draft, query: event.target.value })} /></label>
         <label>开始时间<input type="datetime-local" value={draft.from} onChange={(event) => setDraft({ ...draft, from: event.target.value })} /></label>
         <label>结束时间<input type="datetime-local" value={draft.to} onChange={(event) => setDraft({ ...draft, to: event.target.value })} /></label>
-        <div className="log-filter-actions"><label className="check-line"><input type="checkbox" checked={draft.errors} onChange={(event) => setDraft({ ...draft, errors: event.target.checked })} />只看失败和未确认</label><Button label="应用筛选" type="submit" variant="primary" size="sm" /><button type="button" className="text-link" onClick={() => { setDraft(emptyFilters); setFilters({ ...emptyFilters }); setPage(0); setCursors(['']) }}>重置</button></div>
+        <div className="log-filter-actions"><label className="check-line"><input type="checkbox" checked={draft.errors} onChange={(event) => setDraft({ ...draft, errors: event.target.checked })} />只看失败和未确认</label><Button label="应用筛选" type="submit" variant="primary" size="sm" /><button type="button" className="text-link" onClick={reset}>重置</button></div>
       </form>
     </section>
-    {error && <div role="alert" className="inline-alert page-alert">{error}</div>}
+    {error && <div role="alert" className="inline-alert page-alert">{error}{list && '（保留上次成功的数据）'} <button type="button" className="text-link" onClick={() => void load()}>重试</button></div>}
+    {!list && !error && <p role="status">正在加载请求日志…</p>}
     <section className="page-section"><div className="table-scroll"><table className="data-table log-table"><thead><tr><th>时间 / 密钥</th><th>请求 / 参数</th><th>实际账号</th><th>结果</th><th>预算 / 耗时</th><th>详情</th></tr></thead><tbody>{list?.items.map((entry) => <tr key={entry.id}>
       <td><strong>{entry.key_name}</strong><small>{new Date(entry.created_at).toLocaleString('zh-CN')}</small></td>
       <td><code>{entry.route}</code><small>{entry.model || '图片工具'} · {entry.upscaled_enhance ? 'Enhance Max' : entry.action || '—'}</small><small>{entry.width && entry.height ? `${entry.width} × ${entry.height}` : '—'}{entry.steps ? ` · ${entry.steps} steps` : ''}{entry.n_samples ? ` · ${entry.n_samples} 张` : ''} · {entry.stream ? '流式' : '普通'}</small></td>
@@ -140,7 +180,7 @@ export function LogsPage({ adminKey, keys, accounts, onAuthFailure }: { adminKey
       <td><span className={`log-outcome ${entry.outcome}`}>{entry.status}{entry.stream_error_code ? ` / 流内 ${entry.stream_error_code}` : ''} · {outcomeNames[entry.outcome] || entry.outcome}</span><small className="log-error-summary" title={entry.error}>{entry.error_source ? `${sourceNames[entry.error_source] || entry.error_source}：` : ''}{entry.error || '—'}</small></td>
       <td>{billingNames[entry.billing_state] || entry.billing_state}<small>预留 {entry.reserved_anlas} 点 · {(entry.duration_ms / 1000).toFixed(2)} 秒</small></td>
       <td><button type="button" className="text-link" aria-label={`查看 ${entry.key_name} 的请求详情`} onClick={() => setSelected(entry)}><Eye size={16} />查看</button></td>
-    </tr>)}</tbody></table></div>{list?.items.length === 0 && <div className="empty-state">暂无匹配日志；日志开启后会记录新的生成和图片工具请求。</div>}
+    </tr>)}</tbody></table></div>{!error && list?.items.length === 0 && <div className="empty-state">{hasFilters ? <>没有符合当前筛选条件的日志。<button type="button" className="text-link" onClick={reset}>重置筛选</button></> : stats?.enabled === false ? '当前没有日志，记录功能已关闭。可在配置页开启请求日志。' : '暂无日志，新的生成和图片工具请求将显示在这里。'}</div>}
       <div className="log-pagination"><button type="button" disabled={page === 0 || loading} onClick={() => setPage(page - 1)}>较新</button><span>第 {page + 1} 页{page === 0 && !selected ? ' · 自动刷新' : ''}</span><button type="button" disabled={!list?.next_cursor || loading} onClick={() => { if (list?.next_cursor) { setCursors([...cursors.slice(0, page + 1), list.next_cursor]); setPage(page + 1) } }}>较早</button></div>
     </section>
     {selected && <LogDetails key={selected.id} entry={selected} onClose={() => setSelected(null)} />}
