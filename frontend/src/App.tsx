@@ -24,6 +24,7 @@ type DialogState =
   | { type: 'account-create' }
   | { type: 'account-edit'; account: Account }
   | { type: 'account-delete'; account: Account }
+  | { type: 'charge-pending' }
   | null
 
 const sessionKey = 'novelai-proxy-admin-key'
@@ -220,7 +221,7 @@ function UsagePage({ keys, adminKey }: { keys: ClientKey[]; adminKey: string }) 
   </>
 }
 
-function SettingsPage({ settings, busy, onChange, onSaveAdminPath }: { settings: AdminSettings | null; busy: boolean; onChange: (changes: Partial<AdminSettings>) => void; onSaveAdminPath: (path: string) => Promise<void> }) {
+function SettingsPage({ settings, busy, onChange, onSaveAdminPath, onConfirmChargePending }: { settings: AdminSettings | null; busy: boolean; onChange: (changes: Partial<AdminSettings>) => void; onSaveAdminPath: (path: string) => Promise<void>; onConfirmChargePending: () => void }) {
   const [days, setDays] = useSettingsDraft(settings?.archive_retention_days, 30)
   const [capacity, setCapacity] = useSettingsDraft(settings ? settings.archive_max_bytes / 1073741824 : undefined, 20)
   const [adminPath, setAdminPath] = useSettingsDraft(settings?.admin_ui_path, '/console')
@@ -240,7 +241,7 @@ function SettingsPage({ settings, busy, onChange, onSaveAdminPath }: { settings:
       <div className="policy-row"><div className="policy-row-top"><div><strong>允许分配单次多图</strong><small>开启后可在单个密钥中单独授权；多图请求全部消耗点数，不使用 Opus 配额</small></div><label className="switch"><input type="checkbox" checked={settings?.allow_multi_image ?? false} disabled={!settings || busy} onChange={(event) => onChange({ allow_multi_image: event.target.checked })} aria-label="允许分配单次多图" /><span /></label></div></div>
     </section>
     <section className="page-section settings-section"><div className="section-heading"><h2>计费核对</h2></div>
-      <div className="policy-row"><div className="policy-row-top"><div><strong>待核对预留全部计费</strong><small>开启时立即将已有待核对预留计入本地预算，之后未确认的请求也按预留计费；不会重复扣减或增加成功次数。关闭后仅影响之后的请求。</small></div><label className="switch"><input type="checkbox" checked={settings?.charge_pending_as_spent ?? false} disabled={!settings || busy} onChange={(event) => onChange({ charge_pending_as_spent: event.target.checked })} aria-label="待核对预留全部计费" /><span /></label></div></div>
+      <div className="policy-row"><div className="policy-row-top"><div><strong>待核对预留全部计费</strong><small>开启时立即将已有待核对预留计入本地预算，之后未确认的请求也按预留计费；不会重复扣减或增加成功次数。关闭后仅影响之后的请求。</small></div><label className="switch"><input type="checkbox" checked={settings?.charge_pending_as_spent ?? false} disabled={!settings || busy} onChange={(event) => { if (event.target.checked) onConfirmChargePending(); else onChange({ charge_pending_as_spent: false }) }} aria-label="待核对预留全部计费" /><span /></label></div></div>
     </section>
     <section className="page-section settings-section"><div className="section-heading"><h2>请求日志</h2></div>
       <div className="policy-row"><div className="policy-row-top"><div><strong>记录生成和图片工具请求</strong><small>记录参数、账号、错误原因和预算处理；不保存 key、提示词或图片内容</small></div><label className="switch"><input type="checkbox" checked={settings?.logs_enabled ?? true} disabled={!settings || busy} onChange={(event) => onChange({ logs_enabled: event.target.checked })} aria-label="开启请求日志" /><span /></label></div></div>
@@ -414,6 +415,7 @@ export function App() {
       setSettings(previous)
       throw cause
     }
+    if (changes.charge_pending_as_spent) setDialog(null)
     await load(adminKey)
   })
 
@@ -507,7 +509,7 @@ export function App() {
         {view === 'usage' && <UsagePage keys={keys} adminKey={adminKey} />}
         {view === 'archive' && showArchive && <ArchivePage adminKey={adminKey} keys={keys} onStatsChange={setArchiveStats} />}
         {view === 'logs' && <LogsPage adminKey={adminKey} keys={keys} accounts={accounts} onAuthFailure={logout} />}
-        {view === 'settings' && <SettingsPage settings={settings} busy={busy} onChange={(changes) => void changeSettings(changes)} onSaveAdminPath={changeAdminPath} />}
+        {view === 'settings' && <SettingsPage settings={settings} busy={busy} onChange={(changes) => void changeSettings(changes)} onSaveAdminPath={changeAdminPath} onConfirmChargePending={() => { setError(null); setDialog({ type: 'charge-pending' }) }} />}
       </main>
     </div>
     {(dialog?.type === 'create' || dialog?.type === 'edit') && <Modal title={dialog.type === 'create' ? '签发密钥' : `编辑 ${dialog.key.name}`} onClose={() => setDialog(null)}><KeyForm existing={dialog.type === 'edit' ? dialog.key : undefined} accounts={accounts} multiImageAvailable={settings?.allow_multi_image ?? false} busy={busy} error={error} onSave={savePolicy} onClose={() => setDialog(null)} /></Modal>}
@@ -516,6 +518,7 @@ export function App() {
     {dialog?.type === 'revoke' && <Modal title="撤销密钥" onClose={() => setDialog(null)}><div className="modal-body"><p>确认撤销 <strong>{dialog.key.name}</strong>？该密钥将立即无法访问代理。</p><div className="modal-actions"><Button label="取消" variant="secondary" onClick={() => setDialog(null)} /><Button label="撤销密钥" variant="destructive" isLoading={busy} onClick={() => void revoke(dialog.key)} /></div></div></Modal>}
     {dialog?.type === 'rotate' && <Modal title="轮换密钥" onClose={() => setDialog(null)}><div className="modal-body"><p>确认轮换 <strong>{dialog.key.name}</strong>？旧密钥会立即失效；额度和累计用量保留。</p><div className="modal-actions"><Button label="取消" variant="secondary" onClick={() => setDialog(null)} /><Button label="轮换密钥" variant="primary" isLoading={busy} onClick={() => void rotate(dialog.key)} /></div></div></Modal>}
     {dialog?.type === 'reconcile' && <ReconcileModal item={dialog.key} accounts={accounts} busy={busy} error={error} onClose={() => setDialog(null)} onSave={(charged, opus, byAccount) => reconcile(dialog.key, charged, opus, byAccount)} />}
+    {dialog?.type === 'charge-pending' && <Modal title="确认全部计费" onClose={() => { if (!busy) setDialog(null) }}><div className="modal-body"><p>开启后，所有密钥已有的待核对 Anlas 和 Opus 预留将立即提交为本地计费，之后未确认的请求也会按预留计费。</p><p><strong>已提交的待核对状态无法恢复，关闭此设置也不能撤销。</strong>如需核实实际扣费，请先在密钥管理中逐项核对。</p>{error && <div className="form-error" role="alert">{error}</div>}<div className="modal-actions"><Button label="取消" variant="secondary" isDisabled={busy} onClick={() => setDialog(null)} /><Button label="确认全部计费并开启" variant="destructive" isLoading={busy} onClick={() => void changeSettings({ charge_pending_as_spent: true })} /></div></div></Modal>}
     {dialog?.type === 'reveal' && <Modal title="客户端密钥" onClose={() => setDialog(null)}><div className="modal-body"><p><strong>{dialog.name}</strong> 的客户端密钥</p><div className="secret-line"><code>{dialog.key}</code><IconAction label={copied ? '已复制' : '复制密钥'} icon={copied ? <Check size={17} /> : <Copy size={17} />} onClick={() => { void navigator.clipboard.writeText(dialog.key).then(() => setCopied(true)).catch(() => setError('复制失败，请手动选择密钥。')) }} /></div><div className="modal-actions"><Button label="完成" variant="primary" onClick={() => setDialog(null)} /></div></div></Modal>}
   </div>
 }
