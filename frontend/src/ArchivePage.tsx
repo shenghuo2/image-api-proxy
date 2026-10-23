@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { AlertDialog } from '@astryxdesign/core/AlertDialog'
 import { Button } from '@astryxdesign/core/Button'
 import type { ISODateString } from '@astryxdesign/core/Calendar'
@@ -12,21 +12,38 @@ import { TextInput } from '@astryxdesign/core/TextInput'
 import { Download, Eye, Filter, Image as ImageIcon, RefreshCw, Search, Trash2, X } from 'lucide-react'
 import { api, imageBlob, type ArchiveImage, type ArchiveIPs, type ArchiveList, type ArchiveOverview, type ArchiveStats, type ClientKey } from './api'
 import { useAutoRefresh } from './useAutoRefresh'
+import type { UpdateParams } from './navigation'
 
 type ArchiveFilters = { keyID: string; ips: string[]; ipMode: 'include' | 'exclude'; from?: ISODateString; to?: ISODateString }
 
 const emptyFilters = (): ArchiveFilters => ({ keyID: 'all', ips: [], ipMode: 'include' })
+function readFilters(params: URLSearchParams): ArchiveFilters {
+  const date = (name: string) => {
+    const value = params.get(name) ?? ''
+    return /^\d{4}-\d{2}-\d{2}$/.test(value) && Number.isFinite(new Date(value).getTime()) ? value as ISODateString : undefined
+  }
+  const exclude = params.getAll('exclude_ip')
+  return { keyID: params.get('key_id') || 'all', ips: (exclude.length ? exclude : params.getAll('ip')).slice(0, 100), ipMode: exclude.length ? 'exclude' : 'include', from: date('from'), to: date('to') }
+}
+function filterParams(filters: ArchiveFilters) {
+  const params = new URLSearchParams()
+  if (filters.keyID !== 'all') params.set('key_id', filters.keyID)
+  for (const ip of filters.ips) params.append(filters.ipMode === 'exclude' ? 'exclude_ip' : 'ip', ip)
+  if (filters.from) params.set('from', filters.from)
+  if (filters.to) params.set('to', filters.to)
+  return params
+}
 const number = new Intl.NumberFormat('zh-CN')
 
-function ArchiveSummary({ overview, keys }: { overview: ArchiveOverview | null; keys: ClientKey[] }) {
+function ArchiveSummary({ overview, keys, error }: { overview: ArchiveOverview | null; keys: ClientKey[]; error: string }) {
   const names = new Map(keys.map((key) => [key.id, key.name]))
 
   return <section className="page-section archive-analytics">
-    <div className="section-heading"><h2>归档来源</h2><span className="archive-analytics-caption">{overview ? `${number.format(overview.key_count)} 把密钥` : '正在加载…'}</span></div>
+    <div className="section-heading"><h2>归档来源</h2><span className="archive-analytics-caption">{overview ? `${number.format(overview.key_count)} 把密钥` : error ? '统计暂不可用' : '正在加载…'}</span></div>
     <div className="archive-summary-scroll"><table className="archive-summary-table"><thead><tr><th>密钥</th><th>图片</th><th>IP</th><th>空间</th></tr></thead><tbody>
           {overview?.keys.map((item) => <tr key={item.key_id}><td title={names.get(item.key_id) ?? item.key_name}>{names.get(item.key_id) ?? item.key_name}</td><td>{number.format(item.count)}</td><td>{number.format(item.ip_count)}</td><td>{(item.bytes / 1048576).toFixed(1)} MiB</td></tr>)}
           {overview?.keys.length === 0 && <tr><td colSpan={4} className="archive-summary-empty">暂无归档数据</td></tr>}
-          {!overview && <tr><td colSpan={4} className="archive-summary-empty">正在加载统计…</td></tr>}
+          {!overview && <tr><td colSpan={4} className="archive-summary-empty">{error ? '统计加载失败，请重试刷新图库。' : '正在加载统计…'}</td></tr>}
         </tbody></table></div>
   </section>
 }
@@ -35,6 +52,7 @@ function Thumbnail({ adminKey, id }: { adminKey: string; id: string }) {
   const container = useRef<HTMLSpanElement>(null)
   const [visible, setVisible] = useState(false)
   const [url, setUrl] = useState('')
+  const [failed, setFailed] = useState(false)
 
   useEffect(() => {
     if (!container.current || !('IntersectionObserver' in window)) {
@@ -59,11 +77,11 @@ function Thumbnail({ adminKey, id }: { adminKey: string; id: string }) {
       if (!active) return
       current = URL.createObjectURL(blob)
       setUrl(current)
-    }).catch(() => { if (active) setUrl('') })
+    }).catch(() => { if (active) { setUrl(''); setFailed(true) } })
     return () => { active = false; if (current) URL.revokeObjectURL(current) }
   }, [adminKey, id, visible])
 
-  return <span ref={container} className="archive-thumbnail">{url ? <img src={url} alt="生成图片缩略图" /> : <ImageIcon size={26} aria-hidden="true" />}</span>
+  return <span ref={container} className="archive-thumbnail">{url ? <img src={url} alt="生成图片缩略图" /> : failed ? <span>缩略图加载失败<br />点击查看原图</span> : <ImageIcon size={26} aria-hidden="true" />}</span>
 }
 
 function OriginalPreview({ adminKey, image, onClose, onDownload }: { adminKey: string; image: ArchiveImage; onClose: () => void; onDownload: (image: ArchiveImage) => void }) {
@@ -90,10 +108,17 @@ function OriginalPreview({ adminKey, image, onClose, onDownload }: { adminKey: s
   </Dialog>
 }
 
-export function ArchivePage({ adminKey, keys, onStatsChange }: { adminKey: string; keys: ClientKey[]; onStatsChange: (stats: ArchiveStats) => void }) {
-  const [draft, setDraft] = useState<ArchiveFilters>(emptyFilters)
-  const [filters, setFilters] = useState<ArchiveFilters>(emptyFilters)
-  const [page, setPage] = useState(1)
+export function ArchivePage({ params, updateParams, adminKey, keys, onStatsChange }: { params: URLSearchParams; updateParams: UpdateParams; adminKey: string; keys: ClientKey[]; onStatsChange: (stats: ArchiveStats) => void }) {
+  const filters = useMemo(() => readFilters(params), [params])
+  const [draft, setDraft] = useState(filters)
+  const rawPage = Number(params.get('page') ?? 1)
+  const page = Number.isInteger(rawPage) && rawPage >= 1 && rawPage <= 100000 ? rawPage : 1
+  const setPage = useCallback((value: number, replace = false) => {
+    const next = new URLSearchParams(params)
+    if (value > 1) next.set('page', String(value))
+    else next.delete('page')
+    updateParams(next, replace)
+  }, [params, updateParams])
   const [list, setList] = useState<ArchiveList | null>(null)
   const [stats, setStats] = useState<ArchiveStats | null>(null)
   const [overview, setOverview] = useState<ArchiveOverview | null>(null)
@@ -105,6 +130,7 @@ export function ArchivePage({ adminKey, keys, onStatsChange }: { adminKey: strin
   const [deleteTarget, setDeleteTarget] = useState<ArchiveImage | null>(null)
   const [error, setError] = useState('')
   const [overviewError, setOverviewError] = useState('')
+  const [statsError, setStatsError] = useState('')
   const [ipError, setIPError] = useState('')
   const [filterError, setFilterError] = useState('')
   const [loading, setLoading] = useState(false)
@@ -129,7 +155,7 @@ export function ArchivePage({ adminKey, keys, onStatsChange }: { adminKey: strin
       if (request !== requestNumber.current) return
       const lastPage = Math.max(1, Math.ceil(images.total / images.page_size))
       if (page > lastPage) {
-        setPage(lastPage)
+        setPage(lastPage, true)
         return
       }
       setList(images)
@@ -140,9 +166,10 @@ export function ArchivePage({ adminKey, keys, onStatsChange }: { adminKey: strin
       --listLoads.current
       if (request === requestNumber.current) setLoading(false)
     }
-  }, [adminKey, filters, page])
+  }, [adminKey, filters, page, setPage])
 
-  useEffect(() => { void load() }, [load])
+  useEffect(() => { setDraft(filters); setFilterError(''); setError(''); setList(null) }, [filters])
+  useEffect(() => { void load(); return () => { ++requestNumber.current } }, [load])
 
   const loadOverview = useCallback(async () => {
     const request = ++overviewRequestNumber.current
@@ -150,16 +177,19 @@ export function ArchivePage({ adminKey, keys, onStatsChange }: { adminKey: strin
     const start = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 6)
     const end = new Date(today.getFullYear(), today.getMonth(), today.getDate() + 1)
     const params = new URLSearchParams({ from: start.toISOString(), to: end.toISOString(), offset_minutes: String(today.getTimezoneOffset()) })
-    const [summary, analytics] = await Promise.allSettled([api.imageStats(adminKey), api.imageOverview(adminKey, params)])
-    if (request !== overviewRequestNumber.current) return
-    if (summary.status === 'fulfilled') { setStats(summary.value); onStatsChange(summary.value) }
-    if (analytics.status === 'fulfilled') setOverview(analytics.value)
-    const failure = summary.status === 'rejected' ? summary.reason : analytics.status === 'rejected' ? analytics.reason : null
-    if (failure) {
-      setOverviewError(failure instanceof Error ? failure.message : '归档统计加载失败')
-    } else {
-      setOverviewError('')
-    }
+    await Promise.all([
+      api.imageStats(adminKey).then((summary) => {
+        if (request !== overviewRequestNumber.current) return
+        setStats(summary)
+        onStatsChange(summary)
+        setStatsError('')
+      }).catch((cause) => { if (request === overviewRequestNumber.current) setStatsError(cause instanceof Error ? cause.message : '归档统计加载失败') }),
+      api.imageOverview(adminKey, params).then((analytics) => {
+        if (request !== overviewRequestNumber.current) return
+        setOverview(analytics)
+        setOverviewError('')
+      }).catch((cause) => { if (request === overviewRequestNumber.current) setOverviewError(cause instanceof Error ? cause.message : '归档来源加载失败') }),
+    ])
   }, [adminKey, onStatsChange])
 
   const loadIPs = useCallback(async () => {
@@ -195,23 +225,20 @@ export function ArchivePage({ adminKey, keys, onStatsChange }: { adminKey: strin
     }
     setFilterError('')
     setDraft(next)
-    setFilters(next)
-    setPage(1)
+    updateParams(filterParams(next))
   }
 
   const resetFilters = () => {
     setDraft(emptyFilters())
-    setFilters(emptyFilters())
     setFilterError('')
-    setPage(1)
+    updateParams(new URLSearchParams())
   }
 
   const filterByIP = (ip: string) => {
     const next = { ...emptyFilters(), ips: [ip] }
     setDraft(next)
-    setFilters(next)
+    updateParams(filterParams(next))
     setFilterError('')
-    setPage(1)
     window.scrollTo({ top: 0, behavior: 'smooth' })
   }
 
@@ -247,14 +274,15 @@ export function ArchivePage({ adminKey, keys, onStatsChange }: { adminKey: strin
 
   return <>
     <div className="page-intro"><div><h1>生成图库</h1></div><Button label="刷新图库" variant="secondary" size="sm" icon={<RefreshCw size={16} />} isLoading={loading} onClick={refresh} /></div>
-    {error && <div className="inline-alert" role="alert">{error}</div>}
+    {error && <div className="inline-alert" role="alert">{error}{list && '（保留上次成功的数据）'} <button type="button" className="text-link" onClick={() => void load()}>重试</button></div>}
+    {statsError && <div className="inline-alert" role="alert">归档统计：{statsError}</div>}
     {overviewError && <div className="inline-alert" role="alert">统计：{overviewError}</div>}
     {ipError && <div className="inline-alert" role="alert">IP 列表：{ipError}</div>}
     <div className="archive-stats"><span>图片 <strong>{stats ? number.format(stats.count) : '—'}</strong></span><span>已占用 <strong>{stats ? `${(stats.bytes / 1073741824).toFixed(2)} GiB` : '—'}</strong></span><span>生成批次 <strong>{overview ? number.format(overview.group_count) : '—'}</strong></span><span>来源 IP <strong>{overview ? number.format(overview.ip_count) : '—'}</strong></span><span>待处理 <strong>{stats?.pending ?? '—'}</strong></span><span>归档失败 <strong>{stats?.failures ?? '—'}</strong></span></div>
     {stats?.last_error && <div className="inline-alert" role="status">最近失败：{stats.last_error}</div>}
-    <ArchiveSummary overview={overview} keys={keys} />
+    <ArchiveSummary overview={overview} keys={keys} error={overviewError} />
     <section className="page-section archive-section">
-      <div className="section-heading archive-gallery-heading"><div><h2>图片记录</h2></div><span>{list ? `${number.format(list.total)} 张符合条件` : '正在加载…'}</span></div>
+      <div className="section-heading archive-gallery-heading"><div><h2>图片记录</h2></div><span>{list ? `${number.format(list.total)} 张符合条件` : error ? '图库暂不可用' : '正在加载…'}</span></div>
       <form className="archive-filters" onSubmit={applyFilters}>
         <Selector label="密钥" options={keyOptions} value={draft.keyID} onChange={(keyID) => setDraft((value) => ({ ...value, keyID }))} hasSearch={keys.length > 8} width="100%" size="sm" />
         <MultiSelector label="IP 地址" options={ipOptions} value={draft.ips} onChange={(ips) => setDraft((value) => ({ ...value, ips }))} placeholder="全部 IP" hasSearch searchPlaceholder="搜索 IP" hasClear triggerDisplay="count" formatValue={(items) => `${items.length} 个 IP`} emptyText="暂无归档 IP" width="100%" size="sm" isLoading={ipLoading} />
@@ -276,9 +304,10 @@ export function ArchivePage({ adminKey, keys, onStatsChange }: { adminKey: strin
             <div className="archive-item-bottom"><span>{(item.bytes / 1048576).toFixed(2)} MiB{item.group_size > 1 ? ` · 同组 ${item.group_size} 张` : ''}</span><div className="archive-actions"><button type="button" title="查看原图" aria-label="查看原图" onClick={() => setPreview(item)}><Eye size={17} /></button><button type="button" title="下载原图" aria-label="下载原图" onClick={() => void download(item)}><Download size={17} /></button><button type="button" title="删除图片" aria-label="删除图片" onClick={() => setDeleteTarget(item)}><Trash2 size={17} /></button></div></div>
           </div>
         </article>)}</div>
-        {!loading && list?.items.length === 0 && <div className="empty-state">没有符合条件的图片</div>}
+        {!list && !error && <div className="empty-state" role="status">正在加载图片记录…</div>}
+        {!loading && !error && list?.items.length === 0 && <div className="empty-state">{hasFilters ? <>没有符合当前筛选条件的图片。<button type="button" className="text-link" onClick={resetFilters}>清除筛选</button></> : '暂无归档图片。开启全局归档和密钥归档后，新生成的图片将显示在这里。'}</div>}
       </div>
-      {list && list.total > list.page_size && <div className="archive-pager"><span>共 {list.total} 张 · 第 {page} / {Math.ceil(list.total / list.page_size)} 页</span><Pagination page={page} onChange={setPage} totalItems={list.total} pageSize={list.page_size} variant="pages" size="sm" siblingCount={0} isDisabled={loading} label="图库分页" /></div>}
+      {list && list.total > list.page_size && <div className="archive-pager"><span>共 {list.total} 张 · 第 {page} / {Math.ceil(list.total / list.page_size)} 页</span><Pagination page={page} onChange={(value) => setPage(value)} totalItems={list.total} pageSize={list.page_size} variant="pages" size="sm" siblingCount={0} isDisabled={loading} label="图库分页" /></div>}
     </section>
     {preview && <OriginalPreview adminKey={adminKey} image={preview} onClose={() => setPreview(null)} onDownload={(item) => void download(item)} />}
     <AlertDialog isOpen={Boolean(deleteTarget)} onOpenChange={(open) => { if (!open && !deleting) setDeleteTarget(null) }} title="删除归档图片" description={`确定删除 ${deleteTarget?.key_name ?? ''} 的这张图片？原图和缩略图将一起删除。`} cancelLabel="取消" actionLabel="删除" isActionLoading={deleting} onAction={() => void remove()} />

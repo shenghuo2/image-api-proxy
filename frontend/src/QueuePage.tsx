@@ -3,6 +3,7 @@ import { Button } from '@astryxdesign/core/Button'
 import { Clock3, KeyRound, ListOrdered, RefreshCw, Workflow } from 'lucide-react'
 import { api, ApiError, type ClientKey, type QueueEntry, type QueueState } from './api'
 import { useAutoRefresh } from './useAutoRefresh'
+import { DataState } from './DataState'
 
 const number = new Intl.NumberFormat('zh-CN')
 const limitText = (value: number) => value === -1 ? '不限' : number.format(value)
@@ -68,8 +69,8 @@ export function QueuePage({ adminKey, keys, onAuthFailure }: { adminKey: string;
   }
 
   return <>
-    <div className="page-intro"><div><span className="eyebrow">REQUEST QUEUE</span><h1>任务队列</h1><p>{updatedAt ? `更新于 ${updatedAt.toLocaleTimeString('zh-CN')}` : '读取中'}</p></div><Button label="刷新队列" variant="secondary" icon={<RefreshCw size={16} />} isLoading={refreshing} onClick={() => void refresh()} /></div>
-    {error && <div className="inline-alert" role="alert">{error}</div>}
+    <div className="page-intro"><div><span className="eyebrow">REQUEST QUEUE</span><h1>任务队列</h1><p>{updatedAt ? `更新于 ${updatedAt.toLocaleTimeString('zh-CN')}` : error ? '队列暂不可用' : '读取中'}</p></div><Button label="刷新队列" variant="secondary" icon={<RefreshCw size={16} />} isLoading={refreshing} onClick={() => void refresh()} /></div>
+    <DataState label="队列" state={{ ready: state !== null, loading: refreshing, error }} onRetry={() => void refresh()}>
     <div className="metric-grid three">
       <div className="metric"><div className="metric-top"><span className="metric-icon green"><Workflow size={18} /></span><span className="metric-label">正在执行</span></div><strong>{state?.active ? '1' : '0'} <span className="queue-metric-suffix">/ 1</span></strong><span className="metric-detail">{state?.active ? state.active.key_name : '当前空闲'}</span></div>
       <div className="metric"><div className="metric-top"><span className="metric-icon blue"><ListOrdered size={18} /></span><span className="metric-label">等待中</span></div><strong>{number.format(waiting.length)} <span className="queue-metric-suffix">/ {number.format(capacity)}</span></strong><span className="metric-detail">全局等待位置</span></div>
@@ -88,5 +89,6 @@ export function QueuePage({ adminKey, keys, onAuthFailure }: { adminKey: string;
       const maximum = limit >= 0 ? Math.max(1, limit) : capacity
       return <div className="queue-occupancy-row" key={id}><span title={item.name}>{item.name}</span><div className="queue-track"><span style={{ width: `${Math.min(100, item.count / maximum * 100)}%` }} /></div><strong>{item.count} / {limitText(limit)}</strong></div>
     })}</div></section>}
+    </DataState>
   </>
 }
