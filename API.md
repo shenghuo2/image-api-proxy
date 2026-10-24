@@ -31,6 +31,8 @@ Authorization: Bearer <key>
 
 同样支持以 `$BASE/image` 为基址调用这些路径。`/ai/upscale` 对应仍可用的 V5 扩散超分；已停用的传统超分 `/api/ai/upscale` 不提供。`/user/login`、图像标注和标签建议不开放，服务端 Token 不会返回给客户端。查询参数、未列出的目标和非预期方法不会转发；生成模型仅接受 NAI 3/4/4.5/5 已知型号。
 
+v0.1.6 新增 NAI 5 Full Medium 的 `nai-diffusion-5-full-medium` 和重绘模型 `nai-diffusion-5-full-medium-inpainting`，普通、流式、`/image` 别名、multipart 和持久化任务均支持。Medium 固定为 `steps: 14`，其他步数返回 400；客户端应使用 `sampler: "k_euler_ancestral"` 并省略 `cfg_rescale`，代理不重写请求体。按 [Plana-App 的 Medium 适配](https://github.com/shenghuo2/Plana-App/commit/defd400fd6ad1811101930e3f6e5aef008938157)，公式的步数项使用 `1 / 1.06521739` 系数，再按 V5 乘 1.5 并取整。例如 832×1216 的公式参考点数为 17、1024×1536 为 26；本地 Anlas 预算仍按原有保守预留计算，不能直接视为官方实际扣费。Medium 沿用 V5 的 Opus 资格及低余额保护。
+
 例如，使用官方格式的生成请求体 `request.json` 调用一次性生成接口：
 
 ```bash
@@ -210,7 +212,7 @@ curl -X DELETE -H "Authorization: Bearer $ADMIN_KEY" \
 
 `GET /admin/queue` 返回 `capacity`、`active` 和按位置排序的 `waiting`。每项只包含 key ID、备注名称、持久化任务 ID（若有）、请求路由与排队/开始时间，不包含 Token、提示词或图片。管理面板的“任务队列”页会在可见时每 5 秒读取一次这个本地快照；该请求不进入生成队列，也不会刷新官方额度。普通同步等待请求在服务进程重启后消失，持久化任务从磁盘恢复。
 
-每个账号的官方订阅独立缓存 5 分钟，可用 `PROXY_QUOTA_TTL` 设为 1 分钟至 1 小时。缓存期内各请求只使用对应账号的本地预计余额；单账号刷新失败后 30 秒内不会反复请求官方，池模式会继续尝试其他可用账号。管理员可查看 `snapshot_age_seconds`，或调用刷新接口；因此 `GET /admin/quota` 和 `GET /user/subscription` 不保证实时反映官方变化。
+每个账号的官方订阅独立缓存 5 分钟，可用 `PROXY_QUOTA_TTL` 设为 1 分钟至 1 小时。缓存期内各请求只使用对应账号的本地预计余额；单账号刷新失败后 30 秒内不会反复请求官方，池模式会继续尝试其他可用账号。管理接口的额度网络请求在生成 FIFO 之外执行，单次请求最多并发查询 4 个账号；发布结果前校验期间的扣费及账号变更，避免旧快照覆盖本地扣费。首次查询时若某账号已有刷新在进行且尚无缓存，其他账号可用时汇总中的 `account_errors` 会列出该账号；所有账号均不可用时返回 502，可稍后重试。管理员可查看 `snapshot_age_seconds`，或调用刷新接口；因此 `GET /admin/quota` 和 `GET /user/subscription` 不保证实时反映官方变化。
 
 生成前按像素、步数和附加项保守预留 Anlas；Vibe 编码预留 2 Anlas，超分预留 200 Anlas。Opus 免费尺寸请求按每张 1 次计入 key 上限；V5 的 Opus 配额低于 5% 且尚未耗尽时会拒绝这类请求，以免无法判断官方是否会改扣 Anlas。普通上游 2xx 会按预留值记账；流式请求收到完整有效终图即按成功结算，终图之后断连不会留下待核对。明确的 HTTP 4xx 或流内 4xx 错误帧会退回；5xx、终图前断连、取消及缺少有效终图的流式响应默认保留待核对预留。代理**不再为每个任务查询前后官方余额**，因此本地扣费是保守估算，不会按单次官方实际扣费自动退款；周期刷新只校准各账号的预计余额，无法准确把差额追溯到某把 key。管理员可结合官方账目调整上限，或用 `/reconcile` 处理待核对请求；人工核对后下一次读取官方额度会重新获取快照。
 

@@ -33,6 +33,8 @@
 
 ### Docker / VPS（推荐）
 
+当前版本为 **v0.1.6**，新增 NAI 5 Full Medium 兼容，包含账本与图库性能优化、额度刷新并发修复，以及控制台导航、密钥查看和键盘操作改进；升级前请阅读 [版本记录](CHANGELOG.md#v016)。
+
 按 [Docker 部署教程](docs/USAGE.md) 安装并启动。教程包含 Docker Compose、单容器、持久化存储、HTTPS 反向代理及升级说明。
 
 ### Cloudflare Workers
@@ -46,6 +48,7 @@
 - [部署与使用](docs/USAGE.md)：安装、管理面板、图库、数据与反向代理。
 - [API 参考](API.md) / [接入指南](INTEGRATION.md)：请求格式与第三方接入。
 - [开发指南](docs/DEVELOPMENT.md)：本地运行与测试。
+- [版本记录](CHANGELOG.md)：更新内容及升级注意事项。
 
 ## License
 
