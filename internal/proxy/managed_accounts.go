@@ -35,7 +35,6 @@ func (a upstreamAccount) provider() string {
 var newAPIModels = []string{
 	"nai-diffusion-4-5-full", "nai-diffusion-4-5-curated",
 	"nai-diffusion-5-full", "nai-diffusion-5-curated",
-	"nai-diffusion-5-full-medium",
 }
 
 func validNewAPIModels(models []string) bool {
@@ -70,6 +69,10 @@ func (a upstreamAccount) supports(path, model string) bool {
 	base := model
 	if len(base) > len("-inpainting") && base[len(base)-len("-inpainting"):] == "-inpainting" {
 		base = base[:len(base)-len("-inpainting")]
+	}
+	// Medium is a 5 Full variant and shares its relay permission.
+	if base == "nai-diffusion-5-full-medium" {
+		base = "nai-diffusion-5-full"
 	}
 	for _, enabled := range a.EnabledModels {
 		if base == enabled {

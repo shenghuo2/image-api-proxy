@@ -33,7 +33,7 @@ Authorization: Bearer <key>
 
 v0.1.6 新增 NAI 5 Full Medium 的 `nai-diffusion-5-full-medium` 和重绘模型 `nai-diffusion-5-full-medium-inpainting`，普通、流式、`/image` 别名、multipart 和持久化任务均支持。Medium 固定为 `steps: 14`，其他步数返回 400；客户端应使用 `sampler: "k_euler_ancestral"` 并省略 `cfg_rescale`，代理不重写请求体。按 [Plana-App 的 Medium 适配](https://github.com/shenghuo2/Plana-App/commit/defd400fd6ad1811101930e3f6e5aef008938157)，公式的步数项使用 `1 / 1.06521739` 系数，再按 V5 乘 1.5 并取整。例如 832×1216 的公式参考点数为 17、1024×1536 为 26；中转站按公式参考点数预留，官方账号的 Anlas 预算保留原有保守预留（上述尺寸分别为 26、37），均不能直接视为实际扣费。官方 Medium 沿用 V5 的 Opus 资格及低余额保护。
 
-中转站须在 `enabled_models` 中显式启用 `nai-diffusion-5-full-medium`；原有 `nai-diffusion-5-full` 权限不包含 Medium，升级不改写已有模型列表。该开关同时约束 Medium 文生图及重绘：文生图走中转站，图生图与 `-inpainting` 走配置的备用官方账号。未启用模型或缺少所需备用账号时返回 503，不预留预算。Medium 的 14 步不会触发超过 28 步的官方补充；备用账号使用仍受原 key 的点数、Opus 权限和余额约束。
+Medium 沿用 `enabled_models` 中的 `nai-diffusion-5-full` 权限，已有账号启用 5 Full 即可使用，模型开关仍为原来的四项。该权限同时约束 Full、Medium 及其重绘型号：文生图走中转站，图生图与 `-inpainting` 走配置的备用官方账号。未启用 5 Full 或缺少所需备用账号时返回 503，不预留预算。Medium 的 14 步不会触发超过 28 步的官方补充；备用账号使用仍受原 key 的点数、Opus 权限和余额约束。本地 Opus 预算仍按每张 1 次预留，官方实际百分比消耗以余额快照为准；Medium 点数公式的系数不直接作为 Opus 扣减系数。
 
 例如，使用官方格式的生成请求体 `request.json` 调用一次性生成接口：
 
@@ -124,7 +124,7 @@ curl -H "Authorization: Bearer $ADMIN_KEY" -H 'Content-Type: application/json' \
 
 `account_id` 选择上游账号。新 key 默认 `pool`，每次生成从已启用账号依次轮询，跳过额度不足或暂不可用的账号；也可指定 `GET /admin/accounts` 返回的账号 ID 进行固定绑定。停用账号后，池不会再选它，固定绑定的 key 在重新启用前不可生成。旧账本中没有 `account_id` 的 key 继续绑定 `default` 账号；已有用量的 key 不允许更换账号策略。所有账号共用同一条 FIFO 队列，不会跨账号并发转发。账号 Token 在服务端加密保存；更换管理员密钥后需重新录入无法解密的账号 Token。
 
-中转站账号示例：`{"name":"中转站","provider":"new_api","origin":"https://relay.example.com","token":"<中转站 Key>","enabled_models":["nai-diffusion-4-5-full","nai-diffusion-4-5-curated","nai-diffusion-5-full","nai-diffusion-5-full-medium","nai-diffusion-5-curated"],"fallback_account_id":"default","fallback_high_steps":false}`。`origin` 必须显式填写你使用的中转站地址，为无路径、查询或凭据的 HTTP(S) 根地址；示例域名不提供服务。中转站不提供可信的官方余额或 Opus 快照；`GET /admin/quota` 的官方汇总只包含可查询的官方账号，`account_quotas` 对中转站返回 `upstream_balance_known:false` 及空余额。混合账号池的预算无法归属到某个上游，单列在 `unattributed_pool_fixed_anlas` 和 `unattributed_pool_purchased_anlas`。允许的 Anlas 上限作为本地预算；账号池只会把已启用模型的文生图请求交给中转站。4.5 Full 的流式路由可能被上游以 402 拒绝，代理不会回退到普通路由。
+中转站账号示例：`{"name":"中转站","provider":"new_api","origin":"https://relay.example.com","token":"<中转站 Key>","enabled_models":["nai-diffusion-4-5-full","nai-diffusion-4-5-curated","nai-diffusion-5-full","nai-diffusion-5-curated"],"fallback_account_id":"default","fallback_high_steps":false}`。`origin` 必须显式填写你使用的中转站地址，为无路径、查询或凭据的 HTTP(S) 根地址；示例域名不提供服务。中转站不提供可信的官方余额或 Opus 快照；`GET /admin/quota` 的官方汇总只包含可查询的官方账号，`account_quotas` 对中转站返回 `upstream_balance_known:false` 及空余额。混合账号池的预算无法归属到某个上游，单列在 `unattributed_pool_fixed_anlas` 和 `unattributed_pool_purchased_anlas`。允许的 Anlas 上限作为本地预算；账号池只会把已启用模型的文生图请求交给中转站。4.5 Full 的流式路由可能被上游以 402 拒绝，代理不会回退到普通路由。
 
 `fallback_account_id` 可在创建或编辑中转站账号时指定，省略时保留原配置，设为 `""` 则关闭备用账号。目标必须是已启用的 NovelAI 官方账号；禁止指向其他中转站、账号池或自身。`/ai/upscale`、`/ai/encode-vibe`、`/ai/augment-image` 及其 `/image` 别名使用备用账号；生成接口中的非 `generate` action、主输入 `image`/`mask`、`upscaled_enhance:true` 或 `-inpainting` 模型也使用备用账号。Vibe 和导演参考图不会被当作主输入图片。生成模型开关仍有效；不在启用列表中的模型不会通过备用账号放行。普通文生图的大尺寸仍使用中转站，超过 28 steps 的官方补充需账号 `fallback_high_steps` 与 key 的 `allow_fallback_high_steps` 同时开启。需要备用账号而未配置或备用账号停用时返回 503；停用中转账号也会停止其固定 key 的全部生成。
 

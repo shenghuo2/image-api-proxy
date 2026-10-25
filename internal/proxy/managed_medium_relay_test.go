@@ -16,28 +16,39 @@ import (
 )
 
 const relayMediumModel = "nai-diffusion-5-full-medium"
+const relayFullModel = "nai-diffusion-5-full"
 
-func TestRelayMediumAccountPermissionsSurviveRestart(t *testing.T) {
+func TestRelayMediumSharesFullPermissionAcrossRestart(t *testing.T) {
 	f := newFallbackTestProxy(t, 3)
 	t.Cleanup(f.h.BeginDrain)
-	legacyModels := []string{"nai-diffusion-4-5-full", "nai-diffusion-4-5-curated", "nai-diffusion-5-full", "nai-diffusion-5-curated"}
+	legacyModels := []string{"nai-diffusion-4-5-full", "nai-diffusion-4-5-curated", relayFullModel, "nai-diffusion-5-curated"}
 	doManaged(t, managedRequest(t, http.MethodPut, f.url+"/admin/accounts/"+f.relayID, testAdminKey, map[string]any{"enabled_models": legacyModels}), http.StatusOK)
 	key, _ := f.key(t, map[string]any{"allow_fixed_anlas": true, "fixed_anlas_limit": 500})
 	for _, model := range []string{relayMediumModel, relayMediumModel + "-inpainting"} {
-		f.send(t, managedRequest(t, http.MethodPost, f.url+"/ai/generate-image", key, json.RawMessage(mediumTestBody(model, 1024, 1536, 14))), http.StatusServiceUnavailable)
+		f.send(t, managedRequest(t, http.MethodPost, f.url+"/ai/generate-image", key, json.RawMessage(mediumTestBody(model, 1024, 1536, 14))), http.StatusOK)
 	}
 	storedKey, _ := f.h.store.find(key)
-	if len(f.snapshot()) != 0 || storedKey.FixedSpent != 0 || storedKey.FixedPending != 0 || storedKey.SuccessfulGenerations != 0 {
-		t.Fatal("a disabled Medium model reached an upstream or consumed budget")
+	calls := f.snapshot()
+	if len(calls) != 2 || calls[0].provider != providerNewAPI || calls[1].provider != providerNovelAI || storedKey.FixedSpent != 63 || storedKey.FixedPending != 0 || storedKey.SuccessfulGenerations != 2 {
+		t.Fatal("existing 5 Full permission did not allow Medium relay and fallback requests")
 	}
 	legacy, _ := f.h.accounts.find(f.relayID)
 	created := doManaged(t, managedRequest(t, http.MethodPost, f.url+"/admin/accounts", testAdminKey, map[string]any{
-		"name": "Medium only", "provider": providerNewAPI, "origin": legacy.Origin, "token": "medium-relay-test-token-123456789",
-		"enabled_models": []string{relayMediumModel}, "fallback_account_id": defaultAccountID,
+		"name": "Curated only", "provider": providerNewAPI, "origin": legacy.Origin, "token": "curated-relay-test-token-123456789",
+		"enabled_models": []string{"nai-diffusion-5-curated"}, "fallback_account_id": defaultAccountID,
 	}), http.StatusCreated)
-	mediumID := created["id"].(string)
-	// Unrelated edits must preserve both old model selections and the new permission.
-	for _, id := range []string{f.relayID, mediumID} {
+	curatedID := created["id"].(string)
+	blocked := doManaged(t, managedRequest(t, http.MethodPost, f.url+"/admin/keys", testAdminKey, map[string]any{
+		"name": "Curated device", "account_id": curatedID, "allow_fixed_anlas": true, "fixed_anlas_limit": 500,
+	}), http.StatusCreated)["key"].(string)
+	for _, model := range []string{relayFullModel, relayMediumModel, relayMediumModel + "-inpainting"} {
+		f.send(t, managedRequest(t, http.MethodPost, f.url+"/ai/generate-image", blocked, json.RawMessage(mediumTestBody(model, 1024, 1536, 14))), http.StatusServiceUnavailable)
+	}
+	blockedKey, _ := f.h.store.find(blocked)
+	if len(f.snapshot()) != 2 || blockedKey.FixedSpent != 0 || blockedKey.FixedPending != 0 || blockedKey.SuccessfulGenerations != 0 {
+		t.Fatal("a key without 5 Full permission reached upstream or consumed budget")
+	}
+	for _, id := range []string{f.relayID, curatedID} {
 		doManaged(t, managedRequest(t, http.MethodPut, f.url+"/admin/accounts/"+id, testAdminKey, map[string]any{"name": "Renamed " + id}), http.StatusOK)
 	}
 	f.h.BeginDrain()
@@ -49,27 +60,26 @@ func TestRelayMediumAccountPermissionsSurviveRestart(t *testing.T) {
 	for _, tc := range []struct {
 		id     string
 		models []string
-	}{{f.relayID, legacyModels}, {mediumID, []string{relayMediumModel}}} {
+	}{{f.relayID, legacyModels}, {curatedID, []string{"nai-diffusion-5-curated"}}} {
 		account, ok := restarted.accounts.find(tc.id)
 		if !ok || !reflect.DeepEqual(account.EnabledModels, tc.models) {
-			t.Fatalf("restart changed explicit model permissions: %+v", account)
+			t.Fatalf("restart changed model permissions: %+v", account)
 		}
 	}
 	server := httptest.NewServer(restarted)
 	t.Cleanup(server.Close)
-	updated := doManaged(t, managedRequest(t, http.MethodPut, server.URL+"/admin/accounts/"+f.relayID, testAdminKey, map[string]any{
-		"enabled_models": append(append([]string(nil), legacyModels...), relayMediumModel),
-	}), http.StatusOK)
-	if len(updated["enabled_models"].([]any)) != 5 {
-		t.Fatal("the account API rejected all five supported models")
-	}
+	// Medium uses the existing family permission instead of a separate API option.
+	doManaged(t, managedRequest(t, http.MethodPut, server.URL+"/admin/accounts/"+f.relayID, testAdminKey, map[string]any{
+		"enabled_models": []string{relayMediumModel},
+	}), http.StatusBadRequest)
+	doManaged(t, managedRequest(t, http.MethodPost, server.URL+"/ai/generate-image", key, json.RawMessage(mediumTestBody(relayMediumModel, 1024, 1536, 14))), http.StatusOK)
 }
 
 func TestRelayMediumRoutesAndAccounting(t *testing.T) {
 	f := newFallbackTestProxy(t, 3)
 	t.Cleanup(f.h.BeginDrain)
 	doManaged(t, managedRequest(t, http.MethodPut, f.url+"/admin/accounts/"+f.relayID, testAdminKey, map[string]any{
-		"enabled_models": []string{relayMediumModel}, "fallback_high_steps": true,
+		"enabled_models": []string{relayFullModel}, "fallback_high_steps": true,
 	}), http.StatusOK)
 	key, _ := f.key(t, map[string]any{"allow_fixed_anlas": true, "fixed_anlas_limit": 2000, "allow_fallback_high_steps": true})
 	image := archiveTestPNG(color.RGBA{R: 255, A: 255})
@@ -132,7 +142,7 @@ func TestRelayMediumRoutesAndAccounting(t *testing.T) {
 func TestRelayMediumFallbackOpusAndRevocation(t *testing.T) {
 	f := newFallbackTestProxy(t, 3)
 	t.Cleanup(f.h.BeginDrain)
-	doManaged(t, managedRequest(t, http.MethodPut, f.url+"/admin/accounts/"+f.relayID, testAdminKey, map[string]any{"enabled_models": []string{relayMediumModel}}), http.StatusOK)
+	doManaged(t, managedRequest(t, http.MethodPut, f.url+"/admin/accounts/"+f.relayID, testAdminKey, map[string]any{"enabled_models": []string{relayFullModel}}), http.StatusOK)
 	key, _ := f.key(t, map[string]any{"allow_opus": true, "opus_limit_images": 10})
 	// Official Opus permission cannot pay for a relay text request.
 	f.send(t, managedRequest(t, http.MethodPost, f.url+"/ai/generate-image", key, json.RawMessage(mediumTestBody(relayMediumModel, 832, 1216, 14))), http.StatusPaymentRequired)
@@ -141,20 +151,20 @@ func TestRelayMediumFallbackOpusAndRevocation(t *testing.T) {
 	if calls := f.snapshot(); len(calls) != 1 || calls[0].provider != providerNovelAI || stored.OpusUsed != 1 || stored.OpusPending != 0 || stored.FixedSpent != 0 || stored.FormulaAnlas != 17 {
 		t.Fatalf("Medium did not charge only the fallback's Opus budget: %+v", stored)
 	}
-	doManaged(t, managedRequest(t, http.MethodPut, f.url+"/admin/accounts/"+f.relayID, testAdminKey, map[string]any{"enabled_models": []string{"nai-diffusion-5-full"}}), http.StatusOK)
+	doManaged(t, managedRequest(t, http.MethodPut, f.url+"/admin/accounts/"+f.relayID, testAdminKey, map[string]any{"enabled_models": []string{"nai-diffusion-5-curated"}}), http.StatusOK)
 	for _, model := range []string{relayMediumModel, relayMediumModel + "-inpainting"} {
 		f.send(t, managedRequest(t, http.MethodPost, f.url+"/ai/generate-image", key, json.RawMessage(mediumTestBody(model, 832, 1216, 14))), http.StatusServiceUnavailable)
 	}
 	after, _ := f.h.store.find(key)
 	if len(f.snapshot()) != 1 || !reflect.DeepEqual(after, stored) {
-		t.Fatal("revoking Medium permission allowed fallback or changed accounting")
+		t.Fatal("revoking 5 Full permission allowed Medium fallback or changed accounting")
 	}
 }
 
 func TestRelayMediumBudgetAndMissingFallback(t *testing.T) {
 	f := newFallbackTestProxy(t, 3)
 	t.Cleanup(f.h.BeginDrain)
-	doManaged(t, managedRequest(t, http.MethodPut, f.url+"/admin/accounts/"+f.relayID, testAdminKey, map[string]any{"enabled_models": []string{relayMediumModel}}), http.StatusOK)
+	doManaged(t, managedRequest(t, http.MethodPut, f.url+"/admin/accounts/"+f.relayID, testAdminKey, map[string]any{"enabled_models": []string{relayFullModel}}), http.StatusOK)
 	for _, tc := range []struct {
 		model string
 		limit int
@@ -177,7 +187,7 @@ func TestRelayMediumBudgetAndMissingFallback(t *testing.T) {
 func TestRelayMediumDurableJobs(t *testing.T) {
 	f := newFallbackTestProxy(t, 3)
 	t.Cleanup(f.h.BeginDrain)
-	doManaged(t, managedRequest(t, http.MethodPut, f.url+"/admin/accounts/"+f.relayID, testAdminKey, map[string]any{"enabled_models": []string{relayMediumModel}}), http.StatusOK)
+	doManaged(t, managedRequest(t, http.MethodPut, f.url+"/admin/accounts/"+f.relayID, testAdminKey, map[string]any{"enabled_models": []string{relayFullModel}}), http.StatusOK)
 	key, _ := f.key(t, map[string]any{"allow_fixed_anlas": true, "fixed_anlas_limit": 500})
 	var spent, generations int64
 	for _, model := range []string{relayMediumModel, relayMediumModel + "-inpainting"} {
