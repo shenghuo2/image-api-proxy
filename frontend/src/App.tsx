@@ -48,6 +48,7 @@ const newAPIModelOptions = [
   ['nai-diffusion-4-5-full', '4.5 Full'],
   ['nai-diffusion-4-5-curated', '4.5 Curated'],
   ['nai-diffusion-5-full', '5 Full'],
+  ['nai-diffusion-5-full-medium', '5 Full Medium'],
   ['nai-diffusion-5-curated', '5 Curated'],
 ] as const
 const modelLabel = (model: string) => newAPIModelOptions.find(([id]) => id === model)?.[1] ?? model

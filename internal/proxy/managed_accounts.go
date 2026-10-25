@@ -35,6 +35,7 @@ func (a upstreamAccount) provider() string {
 var newAPIModels = []string{
 	"nai-diffusion-4-5-full", "nai-diffusion-4-5-curated",
 	"nai-diffusion-5-full", "nai-diffusion-5-curated",
+	"nai-diffusion-5-full-medium",
 }
 
 func validNewAPIModels(models []string) bool {
