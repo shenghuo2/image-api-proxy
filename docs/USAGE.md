@@ -27,14 +27,16 @@ docker run -d --name novelai-api-proxy --restart unless-stopped \
   -e PROXY_STATE_PATH=/data/keys.json \
   -v novelai-proxy-data:/data \
   -p 127.0.0.1:8787:8787 \
-  shenghuo2/novelai-api-proxy:v0.1.5-relay-compat-3
+  shenghuo2/novelai-api-proxy:v0.1.6-relay-compat
 ```
 
 ## 访问与升级
 
-本分支的兼容中转站镜像使用 `vX.Y.Z-relay-compat` 标签，与对应主线版本保持一致；同一主线版本的后续兼容发布追加 `-2`、`-3` 等修订后缀，随特性分支独立发布。当前版本为 `v0.1.5-relay-compat-3`，同步主线 `v0.1.5` 的请求日志与生成尺寸修复，并将官方高步数补充细分到每把 key 的权限。
+本分支的兼容中转站镜像使用 `vX.Y.Z-relay-compat` 标签，与对应主线版本保持一致；同一主线版本的后续兼容发布追加 `-2`、`-3` 等修订后缀，随特性分支独立发布。当前版本为 `v0.1.6-relay-compat`，同步主线 `v0.1.6` 的账本、图库性能优化、额度并发修复和控制台改进，新增独立的 Medium 模型权限，保留逐账号与逐 key 的官方高步数补充授权。
 
-镜像在 Docker Hub 使用标签 `shenghuo2/novelai-api-proxy:v0.1.5-relay-compat-3`，支持 `linux/amd64` 和 `linux/arm64`。需要局域网访问时，将 `-p` 中的 `127.0.0.1` 换成主机局域网 IP，并相应修改 `PROXY_BIND_ADDR`；公网访问应通过 HTTPS 反向代理。
+镜像使用标签 `shenghuo2/novelai-api-proxy:v0.1.6-relay-compat`，支持 `linux/amd64` 和 `linux/arm64`。需要局域网访问时，将 `-p` 中的 `127.0.0.1` 换成主机局域网 IP，并相应修改 `PROXY_BIND_ADDR`；公网访问应通过 HTTPS 反向代理。
+
+更新内容见 [版本记录](../CHANGELOG.md#v016-relay-compat)。从 `v0.1.5-relay-compat-3` 升级时，SQLite 结构版本由 3 升至 4，启动时自动添加图库索引；**升级前备份整个 `/data` 卷**。回退旧镜像须恢复升级前备份，不能直接使用升级后的数据库。
 
 升级时继续挂载同一个 `/data` 卷；Compose 部署执行 `docker compose up -d --build`。`docker run` 部署请将镜像标签改为新版并重新创建容器，保留原数据卷。
 

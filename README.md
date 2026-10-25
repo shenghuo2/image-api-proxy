@@ -33,7 +33,7 @@
 
 ### Docker / VPS（推荐）
 
-本分支镜像为 `shenghuo2/novelai-api-proxy:v0.1.5-relay-compat-3`，在主线 `v0.1.5` 基础上提供 New API 中转站兼容。
+本分支版本为 **v0.1.6-relay-compat**，镜像标签为 `shenghuo2/novelai-api-proxy:v0.1.6-relay-compat`。同步主线 `v0.1.6` 的性能、稳定性和控制台改进，新增独立的 **5 Full Medium** 中转模型权限及官方备用兼容；升级前请阅读 [版本记录](CHANGELOG.md#v016-relay-compat)。
 
 按 [Docker 部署教程](docs/USAGE.md) 安装并启动。教程包含 Docker Compose、单容器、持久化存储、HTTPS 反向代理及升级说明。
 
