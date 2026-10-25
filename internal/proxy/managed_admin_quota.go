@@ -27,6 +27,12 @@ func (h *ManagedHandler) adminQuotas(r *http.Request, accountID string, force bo
 	if err != nil {
 		return nil, nil, err
 	}
+	handedOff := false
+	defer func() {
+		if !handedOff && release != nil {
+			release()
+		}
+	}()
 	accounts := h.accounts.snapshot()
 	results := make(map[string]*quotaSnapshot)
 	var refreshes []*adminQuotaRefresh
@@ -66,6 +72,7 @@ func (h *ManagedHandler) adminQuotas(r *http.Request, accountID string, force bo
 	}
 	if len(refreshes) == 0 {
 		h.projectAdminQuotas(results)
+		handedOff = true
 		return results, release, nil
 	}
 	defer func() {
@@ -74,6 +81,7 @@ func (h *ManagedHandler) adminQuotas(r *http.Request, accountID string, force bo
 		}
 	}()
 	release()
+	release = nil
 
 	var workers sync.WaitGroup
 	limit := make(chan struct{}, 4)
@@ -99,7 +107,8 @@ func (h *ManagedHandler) adminQuotas(r *http.Request, accountID string, force bo
 	}
 	// Cached pointers collected before the fetch may have been replaced meanwhile.
 	for id, previous := range results {
-		if !previous.UnknownBalance {
+		// Cold official accounts may have no snapshot; relay placeholders stay local.
+		if previous == nil || !previous.UnknownBalance {
 			results[id] = h.quotas[id]
 		}
 	}
@@ -122,6 +131,7 @@ func (h *ManagedHandler) adminQuotas(r *http.Request, accountID string, force bo
 		}
 	}
 	h.projectAdminQuotas(results)
+	handedOff = true
 	return results, release, nil
 }
 

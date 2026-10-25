@@ -27,7 +27,8 @@ func TestAdminArchiveFiltersAndOverview(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	base := time.Date(2026, 9, 24, 16, 0, 0, 0, time.UTC)
+	now := time.Now().UTC()
+	base := time.Date(now.Year(), now.Month(), now.Day(), 16, 0, 0, 0, time.UTC).AddDate(0, 0, -1)
 	entries := []struct {
 		ip, key, group string
 		hour           int
@@ -99,7 +100,7 @@ func TestAdminArchiveFiltersAndOverview(t *testing.T) {
 	if overview.Count != 4 || overview.Bytes != 4096 || overview.IPCount != 3 || overview.KeyCount != 2 || overview.GroupCount != 3 || len(overview.Keys) != 2 || len(overview.Hours) != 3 {
 		t.Fatalf("overview counts: %+v", overview)
 	}
-	if overview.Hours[0].Date != "2026-09-25" || overview.Hours[0].Hour != 0 || overview.Hours[1].Hour != 1 || overview.Hours[1].Count != 2 {
+	if overview.Hours[0].Date != base.Add(8*time.Hour).Format("2006-01-02") || overview.Hours[0].Hour != 0 || overview.Hours[1].Hour != 1 || overview.Hours[1].Count != 2 {
 		t.Fatalf("overview hours: %+v", overview.Hours)
 	}
 	if response := archiveAdminGet(t, h, "/admin/images/overview?from=bad&to=bad&offset_minutes=0"); response.Code != 400 {
@@ -158,9 +159,10 @@ func TestAdminArchiveIPListLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	createdAt := time.Now().Unix()
 	for index := range 501 {
 		ip := fmt.Sprintf("2001:db8::%x", index)
-		_, err := tx.Exec("INSERT INTO images(id,group_id,key_id,key_name,ip,created_at,bytes,original,thumbnail) VALUES(?,?,?,?,?,?,?,?,?)", fmt.Sprintf("%032x_%02d", index, index%100), "group", "key", "key", ip, 1, 1, "a", "b")
+		_, err := tx.Exec("INSERT INTO images(id,group_id,key_id,key_name,ip,created_at,bytes,original,thumbnail) VALUES(?,?,?,?,?,?,?,?,?)", fmt.Sprintf("%032x_%02d", index, index%100), "group", "key", "key", ip, createdAt, 1, "a", "b")
 		if err != nil {
 			_ = tx.Rollback()
 			t.Fatal(err)

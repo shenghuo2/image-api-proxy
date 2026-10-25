@@ -15,6 +15,10 @@ import (
 // Keep the existing maximum area while allowing portrait and landscape dimensions.
 const maxGenerationPixels = 2048 * 2048
 
+// NAI 5 Full Medium uses a fixed schedule and a distinct step coefficient.
+const nai5MediumSteps = 14
+const nai5MediumStepFactor = 1 / 1.06521739
+
 type jobCost struct {
 	Full             int64
 	FormulaAnlas     int64
@@ -106,6 +110,10 @@ func estimateJob(path string, body []byte, contentType string) (jobCost, error) 
 	if p.Steps < 1 || p.Steps > 50 {
 		return jobCost{}, errors.New("generation steps must be between 1 and 50")
 	}
+	medium := payload.Model == "nai-diffusion-5-full-medium" || payload.Model == "nai-diffusion-5-full-medium-inpainting"
+	if medium && p.Steps != nai5MediumSteps {
+		return jobCost{}, errors.New("generation steps for NAI 5 Full Medium must be 14")
+	}
 	if p.Samples < 1 || p.Samples > 4 {
 		return jobCost{}, errors.New("generation n_samples must be between 1 and 4")
 	}
@@ -113,7 +121,11 @@ func estimateJob(path string, body []byte, contentType string) (jobCost, error) 
 		return jobCost{}, errors.New("generation supports at most 16 Vibe and 10 Director references")
 	}
 	pixels := float64(p.Width * p.Height)
-	base := math.Ceil(2.951823174884865e-6*pixels + 5.753298233447344e-7*pixels*float64(p.Steps))
+	stepFactor := 1.0
+	if medium {
+		stepFactor = nai5MediumStepFactor
+	}
+	base := math.Ceil(2.951823174884865e-6*pixels + 5.753298233447344e-7*pixels*float64(p.Steps)*stepFactor)
 	v5 := strings.HasPrefix(payload.Model, "nai-diffusion-5")
 	if v5 {
 		base = math.Ceil(base * 1.5)
@@ -192,6 +204,7 @@ func allowedGenerationModel(model string) bool {
 		"nai-diffusion-4-5-full", "nai-diffusion-4-5-full-inpainting",
 		"nai-diffusion-4-5-curated", "nai-diffusion-4-5-curated-inpainting",
 		"nai-diffusion-5-full", "nai-diffusion-5-full-inpainting",
+		"nai-diffusion-5-full-medium", "nai-diffusion-5-full-medium-inpainting",
 		"nai-diffusion-5-curated":
 		return true
 	default:
