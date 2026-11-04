@@ -3,6 +3,7 @@ export interface ClientKey {
   name: string
   account_id: string
   account_name?: string
+  account_change_blocked_reason?: 'unfinished_requests' | 'pending_reservations'
   allow_fixed_anlas: boolean
   fixed_anlas_limit: number
   fixed_anlas_spent: number

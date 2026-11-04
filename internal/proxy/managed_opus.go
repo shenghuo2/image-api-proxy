@@ -249,6 +249,10 @@ func topUpIncreasedOpusShare(before, after []clientKey, states map[string]opusAc
 			if account.Disabled || !ok {
 				continue
 			}
+			// A newly eligible account was already seeded by rebalanceOpusBuckets.
+			if !previous.OpusBuckets[account.ID].Seeded {
+				continue
+			}
 			increase := opusShare(after, *key, account.ID, accounts) - opusShare(before, previous, account.ID, accounts)
 			if increase <= 0 {
 				continue

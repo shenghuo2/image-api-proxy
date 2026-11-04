@@ -122,7 +122,11 @@ curl -H "Authorization: Bearer $ADMIN_KEY" -H 'Content-Type: application/json' \
 
 `queue_limit` 设置每把 key 同时占用的**等待位置数**，不计正在执行的请求。`-1` 表示不设逐 key 上限（旧 key 和新 key 默认值），`0` 表示该 key 只能在队列空闲时立即执行，正整数最多为 10000。修改上限只影响后续入队，不会踢出已经等待的请求。所有 key 仍受全局 `PROXY_QUEUE_SIZE` 限制。客户端 `/quota` 返回 `queue_limit`、全局 `queue_length` 和该 key 的 `key_queue_length`。
 
-`account_id` 选择上游账号。新 key 默认 `pool`，每次生成从已启用账号依次轮询，跳过额度不足或暂不可用的账号；也可指定 `GET /admin/accounts` 返回的账号 ID 进行固定绑定。停用账号后，池不会再选它，固定绑定的 key 在重新启用前不可生成。旧账本中没有 `account_id` 的 key 继续绑定 `default` 账号；已有用量的 key 不允许更换账号策略。所有账号共用同一条 FIFO 队列，不会跨账号并发转发。账号 Token 在服务端加密保存；更换管理员密钥后需重新录入无法解密的账号 Token。
+`account_id` 选择上游账号。新 key 默认 `pool`，每次生成从已启用账号依次轮询，跳过额度不足或暂不可用的账号；也可指定 `GET /admin/accounts` 返回的账号 ID 进行固定绑定。停用账号后，池不会再选它，固定绑定的 key 在重新启用前不可生成。旧账本中没有 `account_id` 的 key 继续绑定 `default` 账号；已有已结算用量的 key 可通过 `PUT /admin/keys/{id}` 更换 `account_id`，在固定账号与账号池之间切换；原 key、累计点数/Opus 消耗及生成统计保留，后续请求使用新策略。所有账号共用同一条 FIFO 队列，不会跨账号并发转发。账号 Token 在服务端加密保存；更换管理员密钥后需重新录入无法解密的账号 Token。
+
+切换上游前，该 key 必须没有正在执行或排队的同步/持久化请求，也不能有点数、Opus 或逐账号 bucket 的待核对预留；不满足时返回 409，需等待完成、取消排队任务或先核对额度。检查与策略提交会和请求入队互斥，避免切换期间已有请求被改走新账号。仅修改名称、额度等且 `account_id` 不变时，不受此切换限制。
+
+切换时重新校验目标账号是否启用、剩余预算能否分配及 Opus 权限/比例份额，不会重置累计上限：例如上限 1000、已用 200，换账号后仍剩 800。Opus 比例余额保留实际账号归属；不再使用的账号释放其余额，共用同一官方账号的余额保留，新加入账号按当前可分配额度初始化一次。转到无官方备用的中转站时须关闭 `allow_opus`。切换失败会回滚配置和账本。`GET /admin/keys`、`GET /quota` 在暂不可切换时返回 `account_change_blocked_reason`，值为 `unfinished_requests` 或 `pending_reservations`，可切换时省略。
 
 中转站账号示例：`{"name":"中转站","provider":"new_api","origin":"https://relay.example.com","token":"<中转站 Key>","enabled_models":["nai-diffusion-4-5-full","nai-diffusion-4-5-curated","nai-diffusion-5-full","nai-diffusion-5-curated"],"fallback_account_id":"default","fallback_high_steps":false,"relay_image_operations":false}`。`origin` 必须显式填写你使用的中转站地址，为无路径、查询或凭据的 HTTP(S) 根地址；示例域名不提供服务。中转站不提供可信的官方余额或 Opus 快照；`GET /admin/quota` 的官方汇总只包含可查询的官方账号，`account_quotas` 对中转站返回 `upstream_balance_known:false` 及空余额。混合账号池的预算无法归属到某个上游，单列在 `unattributed_pool_fixed_anlas` 和 `unattributed_pool_purchased_anlas`。允许的 Anlas 上限作为本地预算；账号池只会把已启用模型、符合账号路由配置的请求交给中转站。4.5 Full 的流式路由可能被上游以 402 拒绝，代理不会回退到普通路由。
 

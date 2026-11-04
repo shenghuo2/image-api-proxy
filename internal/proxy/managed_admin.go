@@ -10,48 +10,49 @@ import (
 )
 
 type publicKey struct {
-	ID                     string           `json:"id"`
-	Name                   string           `json:"name"`
-	AccountID              string           `json:"account_id"`
-	AccountName            string           `json:"account_name,omitempty"`
-	AllowFixed             bool             `json:"allow_fixed_anlas"`
-	FixedLimit             int64            `json:"fixed_anlas_limit"`
-	FixedSpent             int64            `json:"fixed_anlas_spent"`
-	FixedPending           int64            `json:"fixed_anlas_pending"`
-	FixedRemaining         int64            `json:"fixed_anlas_remaining"`
-	AllowPurchased         bool             `json:"allow_purchased_anlas"`
-	PurchasedLimit         int64            `json:"purchased_anlas_limit"`
-	PurchasedSpent         int64            `json:"purchased_anlas_spent"`
-	PurchasedPending       int64            `json:"purchased_anlas_pending"`
-	PurchasedRemaining     int64            `json:"purchased_anlas_remaining"`
-	AllowOpus              bool             `json:"allow_opus"`
-	AllowMultiImage        bool             `json:"allow_multi_image"`
-	AllowFallbackHighSteps bool             `json:"allow_fallback_high_steps"`
-	ArchiveEnabled         bool             `json:"archive_enabled"`
-	OpusLimitMode          string           `json:"opus_limit_mode"`
-	OpusLimitPercent       float64          `json:"opus_limit_percent"`
-	OpusLimit              int64            `json:"opus_limit_images"`
-	OpusEffectiveLimit     int64            `json:"opus_effective_limit_images"`
-	OpusUsed               int64            `json:"opus_used_images"`
-	OpusPending            int64            `json:"opus_pending_images"`
-	OpusRemaining          int64            `json:"opus_remaining_images"`
-	OpusPredicted          bool             `json:"opus_predicted"`
-	OpusConfirmedAt        *time.Time       `json:"opus_confirmed_at,omitempty"`
-	OpusPendingByAccount   map[string]int64 `json:"opus_pending_by_account,omitempty"`
-	OpusShareWarning       bool             `json:"opus_share_warning"`
-	SuccessfulGenerations  int64            `json:"successful_generations"`
-	SuccessfulImages       int64            `json:"successful_images"`
-	FormulaAnlas           int64            `json:"formula_anlas"`
-	QueueLimit             int              `json:"queue_limit"`
-	AllocatedAnlas         int64            `json:"allocated_anlas"`
-	SpentAnlas             int64            `json:"spent_anlas"`
-	PendingAnlas           int64            `json:"pending_anlas"`
-	RemainingAnlas         int64            `json:"remaining_anlas"`
-	QueueLength            int              `json:"queue_length"`
-	KeyQueueLength         int              `json:"key_queue_length"`
-	Revoked                bool             `json:"revoked"`
-	KeyRevealable          bool             `json:"key_revealable,omitempty"`
-	Key                    string           `json:"key,omitempty"`
+	ID                         string           `json:"id"`
+	Name                       string           `json:"name"`
+	AccountID                  string           `json:"account_id"`
+	AccountName                string           `json:"account_name,omitempty"`
+	AccountChangeBlockedReason string           `json:"account_change_blocked_reason,omitempty"`
+	AllowFixed                 bool             `json:"allow_fixed_anlas"`
+	FixedLimit                 int64            `json:"fixed_anlas_limit"`
+	FixedSpent                 int64            `json:"fixed_anlas_spent"`
+	FixedPending               int64            `json:"fixed_anlas_pending"`
+	FixedRemaining             int64            `json:"fixed_anlas_remaining"`
+	AllowPurchased             bool             `json:"allow_purchased_anlas"`
+	PurchasedLimit             int64            `json:"purchased_anlas_limit"`
+	PurchasedSpent             int64            `json:"purchased_anlas_spent"`
+	PurchasedPending           int64            `json:"purchased_anlas_pending"`
+	PurchasedRemaining         int64            `json:"purchased_anlas_remaining"`
+	AllowOpus                  bool             `json:"allow_opus"`
+	AllowMultiImage            bool             `json:"allow_multi_image"`
+	AllowFallbackHighSteps     bool             `json:"allow_fallback_high_steps"`
+	ArchiveEnabled             bool             `json:"archive_enabled"`
+	OpusLimitMode              string           `json:"opus_limit_mode"`
+	OpusLimitPercent           float64          `json:"opus_limit_percent"`
+	OpusLimit                  int64            `json:"opus_limit_images"`
+	OpusEffectiveLimit         int64            `json:"opus_effective_limit_images"`
+	OpusUsed                   int64            `json:"opus_used_images"`
+	OpusPending                int64            `json:"opus_pending_images"`
+	OpusRemaining              int64            `json:"opus_remaining_images"`
+	OpusPredicted              bool             `json:"opus_predicted"`
+	OpusConfirmedAt            *time.Time       `json:"opus_confirmed_at,omitempty"`
+	OpusPendingByAccount       map[string]int64 `json:"opus_pending_by_account,omitempty"`
+	OpusShareWarning           bool             `json:"opus_share_warning"`
+	SuccessfulGenerations      int64            `json:"successful_generations"`
+	SuccessfulImages           int64            `json:"successful_images"`
+	FormulaAnlas               int64            `json:"formula_anlas"`
+	QueueLimit                 int              `json:"queue_limit"`
+	AllocatedAnlas             int64            `json:"allocated_anlas"`
+	SpentAnlas                 int64            `json:"spent_anlas"`
+	PendingAnlas               int64            `json:"pending_anlas"`
+	RemainingAnlas             int64            `json:"remaining_anlas"`
+	QueueLength                int              `json:"queue_length"`
+	KeyQueueLength             int              `json:"key_queue_length"`
+	Revoked                    bool             `json:"revoked"`
+	KeyRevealable              bool             `json:"key_revealable,omitempty"`
+	Key                        string           `json:"key,omitempty"`
 }
 
 func viewKey(k clientKey) publicKey {
@@ -120,6 +121,7 @@ func (h *ManagedHandler) revealClientKey(w http.ResponseWriter, id string) {
 
 func (h *ManagedHandler) viewKey(k clientKey) publicKey {
 	view := viewKey(k)
+	view.AccountChangeBlockedReason = h.accountChangeBlockedReason(k)
 	if opusMode(k) == "percent" {
 		var confirmed time.Time
 		view.OpusRemaining, view.OpusEffectiveLimit, view.OpusPredicted, confirmed = h.opusRemainingForKey(k)
@@ -563,6 +565,17 @@ func (h *ManagedHandler) rotateKey(w http.ResponseWriter, r *http.Request, id st
 }
 
 func (h *ManagedHandler) setPolicy(w http.ResponseWriter, r *http.Request, id string, input keyPolicyInput) {
+	if input.AccountID != nil {
+		for _, key := range h.store.snapshot() {
+			if key.ID == id && !key.Revoked && *input.AccountID != keyAccountID(key) {
+				if err := accountChangeError(h.accountChangeBlockedReason(key)); err != nil {
+					http.Error(w, err.Error(), http.StatusConflict)
+					return
+				}
+				break
+			}
+		}
+	}
 	release, err := h.enter(r.Context(), "", r.Method+" "+r.URL.Path, -1)
 	if err != nil {
 		h.queueError(w, err)
@@ -575,16 +588,20 @@ func (h *ManagedHandler) setPolicy(w http.ResponseWriter, r *http.Request, id st
 		return
 	}
 	var updated clientKey
+	// Keep the final check and policy commit atomic with request admission.
+	// The active FIFO ticket belongs to this admin operation, not the key.
+	h.queueMu.Lock()
 	err = h.store.updateWithOpus(func(keys []clientKey, states map[string]opusAccountState) ([]clientKey, error) {
 		before := cloneKeys(keys)
 		for i := range keys {
 			if keys[i].ID == id && !keys[i].Revoked {
-				if input.AccountID != nil && *input.AccountID != keyAccountID(keys[i]) {
+				accountChanged := input.AccountID != nil && *input.AccountID != keyAccountID(keys[i])
+				if accountChanged {
 					if !h.validAccountChoice(*input.AccountID) {
 						return nil, errors.New("account unavailable")
 					}
-					if keys[i].FixedSpent+keys[i].PurchasedSpent+keys[i].OpusUsed != 0 {
-						return nil, errors.New("cannot move a key with usage to another account")
+					if err := accountChangeError(h.accountChangeBlockedReasonLocked(keys[i])); err != nil {
+						return nil, err
 					}
 					keys[i].AccountID = *input.AccountID
 				}
@@ -596,6 +613,17 @@ func (h *ManagedHandler) setPolicy(w http.ResponseWriter, r *http.Request, id st
 				}
 				if keys[i].AllowOpus && !h.keyCanUseOpus(keys[i]) {
 					return nil, errors.New("configure an official fallback account before enabling Opus")
+				}
+				if accountChanged {
+					// Release balances belonging to accounts outside the new policy.
+					// Balances for a shared official account (including a relay's
+					// fallback) stay on that account and retain their spent portion.
+					accounts := h.accounts.snapshot()
+					for accountID := range keys[i].OpusBuckets {
+						if opusShare(keys, keys[i], accountID, accounts) == 0 {
+							delete(keys[i].OpusBuckets, accountID)
+						}
+					}
 				}
 				if !keys[i].AllowOpus || (wasOpusMode == "percent" && opusMode(keys[i]) != "percent") {
 					for accountID, bucket := range keys[i].OpusBuckets {
@@ -635,6 +663,7 @@ func (h *ManagedHandler) setPolicy(w http.ResponseWriter, r *http.Request, id st
 		}
 		return nil, errors.New("key not found")
 	})
+	h.queueMu.Unlock()
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusConflict)
 		return
