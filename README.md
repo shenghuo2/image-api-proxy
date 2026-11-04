@@ -33,7 +33,7 @@
 
 ### Docker / VPS（推荐）
 
-本分支版本为 **v0.1.6-relay-compat**，镜像标签为 `shenghuo2/novelai-api-proxy:v0.1.6-relay-compat`。同步主线 `v0.1.6` 的性能、稳定性和控制台改进，支持 NAI 5 Full Medium 变体及官方备用兼容，Medium 沿用原有 **5 Full** 权限；升级前请阅读 [版本记录](CHANGELOG.md#v016-relay-compat)。
+本分支版本为 **v0.1.6-relay-compat-2**，镜像标签为 `shenghuo2/novelai-api-proxy:v0.1.6-relay-compat-2`。同步主线 `v0.1.6` 的性能、稳定性和控制台改进，支持 NAI 5 Full Medium 变体及官方备用兼容，新增中转站原生图生图和重绘路由，Medium 沿用原有 **5 Full** 权限；升级前请阅读 [版本记录](CHANGELOG.md#v016-relay-compat-2)。
 
 按 [Docker 部署教程](docs/USAGE.md) 安装并启动。教程包含 Docker Compose、单容器、持久化存储、HTTPS 反向代理及升级说明。
 
