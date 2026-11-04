@@ -17,26 +17,28 @@ type publicAccount struct {
 	Provider               string   `json:"provider"`
 	Origin                 string   `json:"origin,omitempty"`
 	EnabledModels          []string `json:"enabled_models,omitempty"`
+	RelayImageOperations   bool     `json:"relay_image_operations"`
 	FallbackAccountID      string   `json:"fallback_account_id,omitempty"`
 	FallbackHighSteps      bool     `json:"fallback_high_steps"`
 	FallbackReferenceCount int      `json:"fallback_reference_count"`
 }
 
 type accountInput struct {
-	Name              string   `json:"name"`
-	Token             string   `json:"token"`
-	Enabled           *bool    `json:"enabled"`
-	Provider          string   `json:"provider"`
-	Origin            *string  `json:"origin"`
-	EnabledModels     []string `json:"enabled_models"`
-	FallbackAccountID *string  `json:"fallback_account_id"`
-	FallbackHighSteps *bool    `json:"fallback_high_steps"`
+	Name                 string   `json:"name"`
+	Token                string   `json:"token"`
+	Enabled              *bool    `json:"enabled"`
+	Provider             string   `json:"provider"`
+	Origin               *string  `json:"origin"`
+	EnabledModels        []string `json:"enabled_models"`
+	RelayImageOperations *bool    `json:"relay_image_operations"`
+	FallbackAccountID    *string  `json:"fallback_account_id"`
+	FallbackHighSteps    *bool    `json:"fallback_high_steps"`
 }
 
 func (h *ManagedHandler) viewAccount(account upstreamAccount, keys []clientKey) publicAccount {
 	_, err := h.vault.open(account.TokenCiphertext)
 	view := publicAccount{ID: account.ID, Name: account.Name, Enabled: !account.Disabled, TokenConfigured: err == nil,
-		Provider: account.provider(), Origin: account.Origin, EnabledModels: account.EnabledModels,
+		Provider: account.provider(), Origin: account.Origin, EnabledModels: account.EnabledModels, RelayImageOperations: account.RelayImageOperations,
 		FallbackAccountID: account.FallbackAccountID, FallbackHighSteps: account.FallbackHighSteps}
 	for _, source := range h.accounts.snapshot() {
 		if source.FallbackAccountID == account.ID {
@@ -177,6 +179,10 @@ func (h *ManagedHandler) createAccount(w http.ResponseWriter, r *http.Request) {
 	if input.Provider == "" {
 		input.Provider = providerNovelAI
 	}
+	if input.RelayImageOperations != nil && *input.RelayImageOperations && input.Provider != providerNewAPI {
+		http.Error(w, "relay image operations require a relay account", http.StatusBadRequest)
+		return
+	}
 	if !validAccountConfig(input.Provider, input.Origin, input.EnabledModels) {
 		http.Error(w, "invalid account provider, origin or models", http.StatusBadRequest)
 		return
@@ -213,6 +219,9 @@ func (h *ManagedHandler) createAccount(w http.ResponseWriter, r *http.Request) {
 	if input.Provider == providerNewAPI {
 		account.Origin = *input.Origin
 		account.EnabledModels = append([]string(nil), input.EnabledModels...)
+		if input.RelayImageOperations != nil {
+			account.RelayImageOperations = *input.RelayImageOperations
+		}
 	}
 	if input.Enabled != nil {
 		account.Disabled = !*input.Enabled
@@ -254,6 +263,10 @@ func (h *ManagedHandler) updateAccount(w http.ResponseWriter, r *http.Request, i
 	}
 	if input.Provider != "" && input.Provider != current.provider() {
 		http.Error(w, "account provider cannot be changed", http.StatusBadRequest)
+		return
+	}
+	if input.RelayImageOperations != nil && *input.RelayImageOperations && current.provider() != providerNewAPI {
+		http.Error(w, "relay image operations require a relay account", http.StatusBadRequest)
 		return
 	}
 	if input.Origin != nil || input.EnabledModels != nil {
@@ -339,6 +352,9 @@ func (h *ManagedHandler) updateAccount(w http.ResponseWriter, r *http.Request, i
 			}
 			if input.EnabledModels != nil {
 				accounts[i].EnabledModels = append([]string(nil), input.EnabledModels...)
+			}
+			if input.RelayImageOperations != nil {
+				accounts[i].RelayImageOperations = *input.RelayImageOperations
 			}
 			accounts[i].FallbackAccountID = fallbackAccountID
 			accounts[i].FallbackHighSteps = fallbackHighSteps

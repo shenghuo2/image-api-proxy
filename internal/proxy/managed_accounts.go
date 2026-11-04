@@ -14,15 +14,16 @@ const providerNovelAI = "novelai"
 const providerNewAPI = "new_api"
 
 type upstreamAccount struct {
-	ID                string   `json:"id"`
-	Name              string   `json:"name"`
-	TokenCiphertext   string   `json:"token_ciphertext"`
-	Disabled          bool     `json:"disabled"`
-	Provider          string   `json:"provider,omitempty"`
-	Origin            string   `json:"origin,omitempty"`
-	EnabledModels     []string `json:"enabled_models,omitempty"`
-	FallbackAccountID string   `json:"fallback_account_id,omitempty"`
-	FallbackHighSteps bool     `json:"fallback_high_steps,omitempty"`
+	ID                   string   `json:"id"`
+	Name                 string   `json:"name"`
+	TokenCiphertext      string   `json:"token_ciphertext"`
+	Disabled             bool     `json:"disabled"`
+	Provider             string   `json:"provider,omitempty"`
+	Origin               string   `json:"origin,omitempty"`
+	EnabledModels        []string `json:"enabled_models,omitempty"`
+	RelayImageOperations bool     `json:"relay_image_operations,omitempty"`
+	FallbackAccountID    string   `json:"fallback_account_id,omitempty"`
+	FallbackHighSteps    bool     `json:"fallback_high_steps,omitempty"`
 }
 
 func (a upstreamAccount) provider() string {

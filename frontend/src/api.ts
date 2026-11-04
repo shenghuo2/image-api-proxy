@@ -77,6 +77,7 @@ export interface Account {
   provider: 'novelai' | 'new_api'
   origin?: string
   enabled_models?: string[]
+  relay_image_operations: boolean
   fallback_account_id?: string
   fallback_high_steps: boolean
   fallback_reference_count: number
@@ -89,6 +90,7 @@ export interface AccountInput {
   provider: Account['provider']
   origin?: string
   enabled_models?: string[]
+  relay_image_operations?: boolean
   fallback_account_id?: string
   fallback_high_steps?: boolean
 }

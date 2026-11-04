@@ -409,7 +409,7 @@ func (h *ManagedHandler) accountCandidatesForJob(k clientKey, path string, cost 
 				continue
 			}
 			allowHighStepFallback := account.FallbackHighSteps && k.AllowFallbackHighSteps
-			if cost.RequiresOfficial || !supported || cost.Steps > 28 && allowHighStepFallback {
+			if cost.RequiresOfficial || cost.ImageOperation && !account.RelayImageOperations || !supported || cost.Steps > 28 && allowHighStepFallback {
 				// Official high-step fallback requires both account and key authorization.
 				if cost.Steps > 28 && !allowHighStepFallback {
 					continue

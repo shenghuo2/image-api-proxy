@@ -29,6 +29,7 @@ type jobCost struct {
 	MultiImage       bool
 	Samples          int
 	Steps            int
+	ImageOperation   bool
 	RequiresOfficial bool
 }
 
@@ -95,6 +96,9 @@ func estimateJob(path string, body []byte, contentType string) (jobCost, error) 
 		hasImageInput(payload.Image) || hasImageInput(payload.Mask) ||
 		hasImageInput(p.Image) || hasImageInput(p.Mask) || p.UpscaledEnhance ||
 		strings.HasSuffix(payload.Model, "-inpainting")
+	// The relay capability covers img2img/infill on the generation endpoints.
+	// Enhance and unknown actions still require the official fallback.
+	requiresOfficial := p.UpscaledEnhance || (payload.Action != "" && payload.Action != "generate" && payload.Action != "img2img" && payload.Action != "infill")
 	if p.Strength != nil && (*p.Strength < 0 || *p.Strength > 1) {
 		return jobCost{}, errors.New("unsupported image strength")
 	}
@@ -150,7 +154,8 @@ func estimateJob(path string, body []byte, contentType string) (jobCost, error) 
 		MultiImage:       p.Samples > 1,
 		Samples:          p.Samples,
 		Steps:            p.Steps,
-		RequiresOfficial: imageOperation,
+		ImageOperation:   imageOperation,
+		RequiresOfficial: requiresOfficial,
 	}, nil
 }
 
