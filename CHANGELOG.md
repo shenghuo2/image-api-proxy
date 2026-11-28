@@ -1,5 +1,15 @@
 # 版本记录
 
+## v0.1.6-relay-compat-3
+
+本版新增 **Plana 中转站** 独立上游类型、同步 Plana-App v1.2.5 的 NovelAI 协议升级，并向调用方透出本代理分配额度明细。
+
+- 新增 **Plana 中转站** 上游类型（`provider: "plana"`），原生支持文生图、图生图、重绘、流式生成、V5 超分和 Vibe 编码；自动查询并缓存 `/user/subscription` 与 `X-Plana-*` 响应头中的上游点数与钱包余额，并在管理面板总览与账号页展示，但遵循本地预算模式（不因上游余额查询瞬时失败阻断分配或生成）。已有 `New API 中转站`（`new_api`）账号可在编辑页直接切换为 `Plana 中转站`。
+- 向下级响应剥离 `X-Plana-*` 头部，保护中转站账务细节不泄露。
+- 向下级透出本代理分配额度：`GET /user/subscription` 新增 `allocated_anlas` 与 `proxy_allocation` 字段，`/user/subscription` 与 `/quota` 均附带 `X-Proxy-Allocated-Anlas`、`X-Proxy-Remaining-Anlas` 响应头，`/quota` 同时返回 `account_name` 与 `account_provider`；有限中转预算不再被截断为 10000；管理面板密钥页新增“已分配 / 剩余”列。
+- 同步 Plana-App v1.2.5 的 NovelAI 协议升级：V5（`nai-diffusion-5*`）支持最多 16 张 Director 精确参考图（V4.5 及更早保持 10 张）；V5 独立超分按源图尺寸分级计费（1–4 点，校验最大 1024×3072 像素）；支持官方 Opus `usage.purchasedPercent` 加购额度；重绘强度兼容 `strength`、`inpaintImg2ImgStrength` 与 `img2img.strength`；请求日志支持记录 `infill` 动作并脱敏 `pk-` 凭据。
+- 默认镜像更新为 `shenghuo2/novelai-api-proxy:v0.1.6-relay-compat-3`，支持 `linux/amd64` 和 `linux/arm64`。从 `v0.1.6-relay-compat-2` 升级无新增数据库结构变更（保持结构版本 4）；从 `v0.1.5` 升级仍需按历史说明备份并迁移至结构版本 4。
+
 ## v0.1.6-relay-compat-2
 
 本版增加中转站原生图生图与重绘兼容，可直接使用支持这些操作的中转站生成图片。2026-11-04 同名重新发布，补充已有 key 更换上游账号的功能；已拉取本标签的实例需重新拉取镜像并重建容器才能更新。
