@@ -215,7 +215,7 @@ func (trace *requestTrace) metadata(body []byte, contentType string) {
 	} else if payload.Model != "" {
 		trace.entry.Model = "unsupported"
 	}
-	for _, action := range []string{"generate", "img2img", "enhance", "inpaint", "emotion", "bg-removal", "colorize", "declutter", "lineart", "sketch"} {
+	for _, action := range []string{"generate", "img2img", "infill", "enhance", "inpaint", "emotion", "bg-removal", "colorize", "declutter", "lineart", "sketch"} {
 		if payload.Action == action || payload.Type == action {
 			trace.entry.Action = action
 		}
@@ -269,7 +269,7 @@ func (trace *requestTrace) settlement(tracked *statusWriter, generated, refund, 
 	}
 }
 
-var logCredentialPattern = regexp.MustCompile(`(?i)\b(?:bearer\s+|sk-|pst-)[A-Za-z0-9._-]+`)
+var logCredentialPattern = regexp.MustCompile(`(?i)\b(?:bearer\s+|sk-|pst-|pk-)[A-Za-z0-9._-]+`)
 var logBinaryPattern = regexp.MustCompile(`[A-Za-z0-9+/=_-]{80,}`)
 
 func (trace *requestTrace) sanitize(message string) string {

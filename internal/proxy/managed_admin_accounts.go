@@ -71,7 +71,11 @@ func (h *ManagedHandler) validFallbackAccount(provider, id string) bool {
 		return true
 	}
 	account, ok := h.accounts.find(id)
-	return provider == providerNewAPI && ok && !account.Disabled && account.provider() == providerNovelAI
+	return isRelayProvider(provider) && ok && !account.Disabled && account.provider() == providerNovelAI
+}
+
+func isRelayProvider(provider string) bool {
+	return provider == providerNewAPI || provider == providerPlana
 }
 
 func (h *ManagedHandler) duplicateAccountToken(token, exceptID string) bool {
@@ -115,7 +119,7 @@ func validateAccountAllocations(keys []clientKey, quotas map[string]*quotaSnapsh
 	var freeFixed, freePurchased int64
 	var unknownBalance bool
 	for id, q := range quotas {
-		if q.UnknownBalance {
+		if q.LocalBudgetOnly || q.UnknownBalance {
 			unknownBalance = true
 			continue
 		}
@@ -179,7 +183,7 @@ func (h *ManagedHandler) createAccount(w http.ResponseWriter, r *http.Request) {
 	if input.Provider == "" {
 		input.Provider = providerNovelAI
 	}
-	if input.RelayImageOperations != nil && *input.RelayImageOperations && input.Provider != providerNewAPI {
+	if input.RelayImageOperations != nil && *input.RelayImageOperations && !isRelayProvider(input.Provider) {
 		http.Error(w, "relay image operations require a relay account", http.StatusBadRequest)
 		return
 	}
@@ -216,11 +220,13 @@ func (h *ManagedHandler) createAccount(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	account := upstreamAccount{ID: id, Name: strings.TrimSpace(input.Name), TokenCiphertext: ciphertext, Provider: input.Provider}
-	if input.Provider == providerNewAPI {
+	if isRelayProvider(input.Provider) {
 		account.Origin = *input.Origin
 		account.EnabledModels = append([]string(nil), input.EnabledModels...)
 		if input.RelayImageOperations != nil {
 			account.RelayImageOperations = *input.RelayImageOperations
+		} else if input.Provider == providerPlana {
+			account.RelayImageOperations = true
 		}
 	}
 	if input.Enabled != nil {
@@ -261,15 +267,19 @@ func (h *ManagedHandler) updateAccount(w http.ResponseWriter, r *http.Request, i
 		http.Error(w, "account not found", http.StatusNotFound)
 		return
 	}
+	targetProvider := current.provider()
 	if input.Provider != "" && input.Provider != current.provider() {
-		http.Error(w, "account provider cannot be changed", http.StatusBadRequest)
-		return
+		if !current.isRelay() || !isRelayProvider(input.Provider) {
+			http.Error(w, "account provider cannot be changed", http.StatusBadRequest)
+			return
+		}
+		targetProvider = input.Provider
 	}
-	if input.RelayImageOperations != nil && *input.RelayImageOperations && current.provider() != providerNewAPI {
+	if input.RelayImageOperations != nil && *input.RelayImageOperations && !isRelayProvider(targetProvider) {
 		http.Error(w, "relay image operations require a relay account", http.StatusBadRequest)
 		return
 	}
-	if input.Origin != nil || input.EnabledModels != nil {
+	if input.Origin != nil || input.EnabledModels != nil || targetProvider != current.provider() {
 		origin := current.Origin
 		models := current.EnabledModels
 		if input.Origin != nil {
@@ -278,7 +288,7 @@ func (h *ManagedHandler) updateAccount(w http.ResponseWriter, r *http.Request, i
 		if input.EnabledModels != nil {
 			models = input.EnabledModels
 		}
-		if !validAccountConfig(current.provider(), &origin, models) {
+		if !validAccountConfig(targetProvider, &origin, models) {
 			http.Error(w, "invalid account origin or models", http.StatusBadRequest)
 			return
 		}
@@ -303,13 +313,13 @@ func (h *ManagedHandler) updateAccount(w http.ResponseWriter, r *http.Request, i
 	} else if fallbackAccountID == "" {
 		fallbackHighSteps = false
 	}
-	if fallbackHighSteps && (current.provider() != providerNewAPI || fallbackAccountID == "" ||
-		((!current.FallbackHighSteps || fallbackAccountID != current.FallbackAccountID) && !h.validFallbackAccount(current.provider(), fallbackAccountID))) {
+	if fallbackHighSteps && (!isRelayProvider(targetProvider) || fallbackAccountID == "" ||
+		((!current.FallbackHighSteps || fallbackAccountID != current.FallbackAccountID) && !h.validFallbackAccount(targetProvider, fallbackAccountID))) {
 		http.Error(w, "high-step fallback requires an enabled official fallback account", http.StatusBadRequest)
 		return
 	}
 	if input.FallbackAccountID != nil && *input.FallbackAccountID != current.FallbackAccountID {
-		if !h.validFallbackAccount(current.provider(), *input.FallbackAccountID) {
+		if !h.validFallbackAccount(targetProvider, *input.FallbackAccountID) {
 			http.Error(w, "fallback must be an enabled official account", http.StatusBadRequest)
 			return
 		}
@@ -347,6 +357,7 @@ func (h *ManagedHandler) updateAccount(w http.ResponseWriter, r *http.Request, i
 			if input.Enabled != nil {
 				accounts[i].Disabled = !*input.Enabled
 			}
+			accounts[i].Provider = targetProvider
 			if input.Origin != nil {
 				accounts[i].Origin = *input.Origin
 			}
@@ -378,7 +389,7 @@ func validAccountConfig(provider string, origin *string, models []string) bool {
 	if provider == providerNovelAI {
 		return (origin == nil || *origin == "") && len(models) == 0
 	}
-	if provider != providerNewAPI || origin == nil || !validNewAPIModels(models) {
+	if !isRelayProvider(provider) || origin == nil || !validNewAPIModels(models) {
 		return false
 	}
 	u, err := parseUpstream(*origin)
@@ -452,13 +463,43 @@ func (h *ManagedHandler) serveAccountQuota(w http.ResponseWriter, r *http.Reques
 }
 
 func accountQuotaView(account upstreamAccount, q *quotaSnapshot, keys []clientKey) map[string]any {
-	fixed, purchased := totalRemainingForAccount(keys, account.ID)
-	if q.UnknownBalance {
+	stats := accountAllocationStats(keys, account.ID)
+	fixed, purchased := stats.RemainingFixed, stats.RemainingPurchased
+	if account.provider() == providerPlana {
+		plana := q.Official.Plana
+		known := plana != nil && plana.Known
+		view := map[string]any{
+			"account_id": account.ID, "name": account.Name, "provider": providerPlana,
+			"upstream_balance_known": known, "upstream_fixed_anlas": nil, "upstream_purchased_anlas": nil,
+			"projected_fixed_anlas": nil, "projected_purchased_anlas": nil,
+			"allocated_fixed_anlas": fixed, "allocated_purchased_anlas": purchased,
+			"allocated_anlas": fixed + purchased, "allocated_total_limit_anlas": stats.LimitTotal,
+			"unlimited_fixed_keys": stats.UnlimitedFixed, "unlimited_purchased_keys": stats.UnlimitedPurchased,
+			"unallocated_fixed_anlas": nil, "unallocated_purchased_anlas": nil,
+			"projected_opus_percent": nil, "allocated_opus_images": 0, "unallocated_opus_images": nil,
+			"opus_predicted": false, "opus_confirmed_at": nil, "opus_next_percent_at": nil,
+			"active": q.Official.Active, "isGracePeriod": q.Official.Grace, "tier": nil,
+			"snapshot_age_seconds": max(0, int64(time.Since(q.Refreshed).Seconds())),
+			"plana_points":         nil, "plana_wallet_yuan": nil, "plana_wallet_fen": nil,
+			"plana_last_price_yuan": nil, "plana_balance_source": "",
+		}
+		if plana != nil {
+			view["plana_points"] = plana.Points
+			view["plana_wallet_yuan"] = plana.WalletYuan
+			view["plana_wallet_fen"] = plana.WalletFen
+			view["plana_last_price_yuan"] = plana.LastPriceYuan
+			view["plana_balance_source"] = plana.Source
+		}
+		return view
+	}
+	if q.LocalBudgetOnly || q.UnknownBalance {
 		return map[string]any{
 			"account_id": account.ID, "name": account.Name, "provider": account.provider(),
 			"upstream_balance_known": false, "upstream_fixed_anlas": nil, "upstream_purchased_anlas": nil,
 			"projected_fixed_anlas": nil, "projected_purchased_anlas": nil,
 			"allocated_fixed_anlas": fixed, "allocated_purchased_anlas": purchased,
+			"allocated_anlas": fixed + purchased, "allocated_total_limit_anlas": stats.LimitTotal,
+			"unlimited_fixed_keys": stats.UnlimitedFixed, "unlimited_purchased_keys": stats.UnlimitedPurchased,
 			"unallocated_fixed_anlas": nil, "unallocated_purchased_anlas": nil,
 			"projected_opus_percent": nil, "allocated_opus_images": 0, "unallocated_opus_images": nil,
 			"opus_predicted": false, "opus_confirmed_at": nil, "opus_next_percent_at": nil,
@@ -475,14 +516,17 @@ func accountQuotaView(account upstreamAccount, q *quotaSnapshot, keys []clientKe
 		"upstream_fixed_anlas": q.Official.Fixed, "upstream_purchased_anlas": q.Official.Purchased,
 		"projected_fixed_anlas": q.Fixed, "projected_purchased_anlas": q.Purchased,
 		"allocated_fixed_anlas": fixed, "allocated_purchased_anlas": purchased,
+		"allocated_anlas": fixed + purchased, "allocated_total_limit_anlas": stats.LimitTotal,
+		"unlimited_fixed_keys": stats.UnlimitedFixed, "unlimited_purchased_keys": stats.UnlimitedPurchased,
 		"unallocated_fixed_anlas": max(0, q.Fixed-fixed), "unallocated_purchased_anlas": max(0, q.Purchased-purchased),
-		"projected_opus_percent":  q.projectedOpusPercent(),
-		"allocated_opus_images":   opusAllocatedImages,
-		"unallocated_opus_images": max(0, opusAvailableImages-opusAllocatedImages),
-		"opus_predicted":          q.OpusPredicted,
-		"opus_confirmed_at":       q.Refreshed,
-		"opus_next_percent_at":    q.OpusNextPercentAt,
-		"active":                  q.Official.Active, "isGracePeriod": q.Official.Grace, "tier": q.Official.Tier,
-		"snapshot_age_seconds": int64(time.Since(q.Refreshed).Seconds()),
+		"projected_opus_percent":          q.projectedOpusPercent(),
+		"upstream_opus_purchased_percent": q.Official.OpusPurchasedPercent,
+		"allocated_opus_images":           opusAllocatedImages,
+		"unallocated_opus_images":         max(0, opusAvailableImages-opusAllocatedImages),
+		"opus_predicted":                  q.OpusPredicted,
+		"opus_confirmed_at":               q.Refreshed,
+		"opus_next_percent_at":            q.OpusNextPercentAt,
+		"active":                          q.Official.Active, "isGracePeriod": q.Official.Grace, "tier": q.Official.Tier,
+		"snapshot_age_seconds":            int64(time.Since(q.Refreshed).Seconds()),
 	}
 }

@@ -64,7 +64,7 @@ v0.1.6 支持 Plana 的 **NAI 5.0 Full Medium**，模型 ID 为 `nai-diffusion-5
 
 relay 版本中，Medium 作为 5 Full 变体沿用现有 **5 Full** 开关，已有账号无需额外启用模型权限。文生图使用中转站；重绘和图生图默认使用备用官方账号，支持这类操作的中转站可开启账号的 `relay_image_operations` 后直接处理；两条路径都受 5 Full 开关约束。中转站按公式参考点数预留，官方备用账号按原有保守预算及 key 的 Opus 权限记账。
 
-请求体格式没有另起一套协议，但代理会在转发前检查费用和参数。目前生成请求只接受已知的 NAI 3/4/4.5/5 模型、`n_samples` 为 1–4、宽高各至少 64、总像素不超过 4,194,304、步数 1–50；Vibe 参考图最多 16 张，Director 参考图最多 10 张。普通生成、图生图及 Enhance（包括 Max）不再限制单边 2048，1024×3072、3072×1024、4096×768 等长图可正常转发，上游仍校验自身支持的尺寸。Opus 免费面积阈值为 1,048,576 像素，超过后使用点数；中转站按公式参考点数预留。单次多图默认关闭，管理员须先在配置页开启全局开关，再为各 key 授权；多图全部按点数预留，不使用 Opus 免费配额。超出代理支持的范围会返回 `400` 和具体校验原因；上游自身的 `400` 状态与响应体原样返回。代理不转发查询参数或编码路径。
+请求体格式没有另起一套协议，但代理会在转发前检查费用和参数。目前生成请求只接受已知的 NAI 3/4/4.5/5 模型、`n_samples` 为 1–4、宽高各至少 64、总像素不超过 4,194,304、步数 1–50；Vibe 参考图最多 16 张，Director 精确参考图在 V5 上最多 16 张、V4.5 及更早最多 10 张；重绘强度同时兼容 `strength`、`inpaintImg2ImgStrength` 与 `img2img.strength`。普通生成、图生图及 Enhance（包括 Max）不再限制单边 2048，1024×3072、3072×1024、4096×768 等长图可正常转发，上游仍校验自身支持的尺寸。Opus 免费面积阈值为 1,048,576 像素，超过后使用点数；中转站按公式参考点数预留。单次多图默认关闭，管理员须先在配置页开启全局开关，再为各 key 授权；多图全部按点数预留，不使用 Opus 免费配额。超出代理支持的范围会返回 `400` 和具体校验原因；上游自身的 `400` 状态与响应体原样返回。代理不转发查询参数或编码路径。
 
 ## 3. 代码中的最小改动
 
@@ -122,15 +122,16 @@ with open("request.json", "rb") as source:
 
 ## 4. 读取当前 key 的额度
 
-原项目若调用官方 `/user/subscription`，可继续调用 `$BASE/user/subscription`。响应保留 `active`、`isGracePeriod`、`tier` 和 `trainingStepsLeft` 这些官方风格字段，但余额已经按当前 key 的权限、累计上限和代理预计的官方余额裁剪：
+原项目若调用官方 `/user/subscription`，可继续调用 `$BASE/user/subscription`。响应保留 `active`、`isGracePeriod`、`tier` 和 `trainingStepsLeft` 这些官方风格字段，并新增 `allocated_anlas`、`proxy_allocation`（及 `X-Proxy-Allocated-Anlas` / `X-Proxy-Remaining-Anlas` 响应头）向调用方明确展示代理分配给该 key 的总配额与剩余额度。余额已按当前 key 的权限、累计上限和代理预计的官方余额裁剪：
 
 | 字段 | 接入代理后的含义 |
 | --- | --- |
 | `trainingStepsLeft.fixedTrainingStepsLeft` | 该 key 仍可使用的订阅点数 |
 | `trainingStepsLeft.purchasedTrainingSteps` | 该 key 仍可使用的付费购入点数 |
+| `allocated_anlas` / `proxy_allocation` | 该 key 在代理内的总分配额、已用、待核对、剩余及所属账号类型 |
 | `usage` | 所选账号或账号池的 Opus 配额与该 key 剩余次数共同限制后的视图；无权限或次数用尽时为 `null` |
 
-代理另提供 `GET $BASE/quota`，同样使用客户端 Bearer key。它**只读取本地账本，不请求官方**，适合接入项目展示用量和剩余权限。主要字段如下：
+代理另提供 `GET $BASE/quota`，同样使用客户端 Bearer key。它**只读取本地账本，不请求官方**，适合接入项目展示用量和剩余权限（同样附带 `X-Proxy-Allocated-Anlas` 与 `X-Proxy-Remaining-Anlas`）。主要字段如下：
 
 | 字段 | 含义 |
 | --- | --- |

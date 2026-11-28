@@ -43,7 +43,7 @@ func (h *ManagedHandler) adminQuotas(r *http.Request, accountID string, force bo
 			continue
 		}
 		if account.provider() == providerNewAPI {
-			results[account.ID] = &quotaSnapshot{UnknownBalance: true, Official: upstreamQuota{Active: true, Tier: 3}, Refreshed: now}
+			results[account.ID] = &quotaSnapshot{LocalBudgetOnly: true, UnknownBalance: true, Official: upstreamQuota{Active: true, Tier: 3}, Refreshed: now}
 			continue
 		}
 		previous := h.quotas[account.ID]
@@ -96,7 +96,11 @@ func (h *ManagedHandler) adminQuotas(r *http.Request, accountID string, force bo
 				refresh.err = r.Context().Err()
 				return
 			}
-			refresh.quota, refresh.err = h.fetchQuota(r.Context(), refresh.token)
+			if refresh.account.provider() == providerPlana {
+				refresh.quota, refresh.err = h.fetchPlanaQuota(r.Context(), refresh.account.Origin, refresh.token)
+			} else {
+				refresh.quota, refresh.err = h.fetchQuota(r.Context(), refresh.token)
+			}
 			refresh.refreshed = time.Now()
 		}(refresh)
 	}
@@ -108,14 +112,14 @@ func (h *ManagedHandler) adminQuotas(r *http.Request, accountID string, force bo
 	// Cached pointers collected before the fetch may have been replaced meanwhile.
 	for id, previous := range results {
 		// Cold official accounts may have no snapshot; relay placeholders stay local.
-		if previous == nil || !previous.UnknownBalance {
+		if previous == nil || !previous.LocalBudgetOnly || h.quotas[id] != nil {
 			results[id] = h.quotas[id]
 		}
 	}
 	for _, refresh := range refreshes {
 		id := refresh.account.ID
 		account, ok := h.accounts.find(id)
-		if !ok || account.Disabled || account.TokenCiphertext != refresh.account.TokenCiphertext {
+		if !ok || account.Disabled || account.TokenCiphertext != refresh.account.TokenCiphertext || account.Origin != refresh.account.Origin {
 			delete(results, id)
 			continue
 		}
@@ -125,7 +129,9 @@ func (h *ManagedHandler) adminQuotas(r *http.Request, accountID string, force bo
 			continue
 		}
 		if refresh.err == nil {
-			if q, publishErr := h.publishQuota(id, refresh.token, refresh.quota, refresh.refreshed); publishErr == nil {
+			if account.provider() == providerPlana {
+				results[id] = h.publishPlanaQuota(id, refresh.quota, refresh.refreshed)
+			} else if q, publishErr := h.publishQuota(id, refresh.token, refresh.quota, refresh.refreshed); publishErr == nil {
 				results[id] = q
 			}
 		}
@@ -142,7 +148,7 @@ func (h *ManagedHandler) projectAdminQuotas(results map[string]*quotaSnapshot) {
 			delete(results, id)
 			continue
 		}
-		if !q.UnknownBalance {
+		if !q.LocalBudgetOnly && !q.UnknownBalance {
 			if _, err := h.predictQuota(id, q, time.Now()); err != nil {
 				delete(results, id)
 			}

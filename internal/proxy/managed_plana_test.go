@@ -1,0 +1,599 @@
+package proxy
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+)
+
+func testEncodedPNG(t *testing.T, width, height int) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	img := image.NewNRGBA(image.Rect(0, 0, width, height))
+	img.Set(0, 0, color.NRGBA{R: 255, A: 255})
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestPlanaAccountCRUDAndRelayUpgrade(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "keys.json")
+	h, err := NewManaged(ManagedConfig{AdminKey: testAdminKey, NovelAIToken: testNAIToken, StatePath: statePath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(h.BeginDrain)
+	server := httptest.NewServer(h)
+	defer server.Close()
+
+	// Create a Plana account; relay_image_operations defaults to true and no official fallback is required.
+	planaAccount := doManaged(t, managedRequest(t, http.MethodPost, server.URL+"/admin/accounts", testAdminKey, map[string]any{
+		"name":           "Plana Main",
+		"provider":       providerPlana,
+		"origin":         "https://plana.example.com",
+		"token":          "pk-plana-test-token-123456789",
+		"enabled_models": []string{"nai-diffusion-5-full", "nai-diffusion-5-curated"},
+	}), http.StatusCreated)
+	if planaAccount["provider"] != providerPlana || planaAccount["relay_image_operations"] != true {
+		t.Fatalf("unexpected plana account metadata: %v", planaAccount)
+	}
+	planaID := planaAccount["id"].(string)
+
+	// Create a New API account, then upgrade it to Plana.
+	newAPIAccount := doManaged(t, managedRequest(t, http.MethodPost, server.URL+"/admin/accounts", testAdminKey, map[string]any{
+		"name":           "Legacy Relay",
+		"provider":       providerNewAPI,
+		"origin":         "https://relay.example.com",
+		"token":          "pk-relay-test-token-123456789",
+		"enabled_models": []string{"nai-diffusion-5-full"},
+	}), http.StatusCreated)
+	newAPIID := newAPIAccount["id"].(string)
+
+	upgraded := doManaged(t, managedRequest(t, http.MethodPut, server.URL+"/admin/accounts/"+newAPIID, testAdminKey, map[string]any{
+		"provider":               providerPlana,
+		"relay_image_operations": true,
+	}), http.StatusOK)
+	if upgraded["provider"] != providerPlana || upgraded["relay_image_operations"] != true {
+		t.Fatalf("failed to upgrade new_api account to plana: %v", upgraded)
+	}
+
+	// Switching between official and relay must still be rejected.
+	doManaged(t, managedRequest(t, http.MethodPut, server.URL+"/admin/accounts/"+defaultAccountID, testAdminKey, map[string]any{
+		"provider": providerPlana,
+	}), http.StatusBadRequest)
+	doManaged(t, managedRequest(t, http.MethodPut, server.URL+"/admin/accounts/"+planaID, testAdminKey, map[string]any{
+		"provider": providerNovelAI,
+	}), http.StatusBadRequest)
+
+	h.BeginDrain()
+	restarted, err := NewManaged(ManagedConfig{AdminKey: testAdminKey, StatePath: statePath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(restarted.BeginDrain)
+	persisted, ok := restarted.accounts.find(newAPIID)
+	if !ok || persisted.provider() != providerPlana || !persisted.RelayImageOperations {
+		t.Fatalf("upgraded plana provider did not persist: ok=%t account=%+v", ok, persisted)
+	}
+}
+
+func TestPlanaQuotaPointsAndWalletDisplay(t *testing.T) {
+	var subCalls atomic.Int32
+	planaA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/user/subscription" {
+			http.NotFound(w, r)
+			return
+		}
+		subCalls.Add(1)
+		w.Header().Set("X-Plana-Points", "123.5")
+		w.Header().Set("X-Plana-Balance", "-3.27")
+		w.Header().Set("X-Plana-Price", "0.05")
+		jsonReply(w, http.StatusOK, map[string]any{
+			"active": true,
+			"tier":   3,
+			"trainingStepsLeft": map[string]any{
+				"fixedTrainingStepsLeft": 100,
+				"purchasedTrainingSteps": 23,
+			},
+		})
+	}))
+	defer planaA.Close()
+
+	planaB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/user/subscription" {
+			http.NotFound(w, r)
+			return
+		}
+		jsonReply(w, http.StatusOK, map[string]any{
+			"active":      true,
+			"tier":        3,
+			"points":      map[string]any{"balance_tenths": 265},
+			"balance_fen": 1500,
+		})
+	}))
+	defer planaB.Close()
+
+	official := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/user/subscription" {
+			jsonReply(w, http.StatusOK, map[string]any{
+				"active": true, "tier": 3,
+				"trainingStepsLeft": map[string]any{"fixedTrainingStepsLeft": 500, "purchasedTrainingSteps": 50},
+				"usage":             map[string]any{"percent": 80, "isNegative": false, "purchasedPercent": 100},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer official.Close()
+
+	h, err := NewManaged(ManagedConfig{
+		AdminKey:      testAdminKey,
+		NovelAIToken:  testNAIToken,
+		StatePath:     filepath.Join(t.TempDir(), "keys.json"),
+		ImageUpstream: official.URL,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(h.BeginDrain)
+	server := httptest.NewServer(h)
+	defer server.Close()
+
+	accA := doManaged(t, managedRequest(t, http.MethodPost, server.URL+"/admin/accounts", testAdminKey, map[string]any{
+		"name": "Plana Header", "provider": providerPlana, "origin": planaA.URL,
+		"token": "pk-plana-header-token-12345678", "enabled_models": []string{"nai-diffusion-5-full"},
+	}), http.StatusCreated)["id"].(string)
+	accB := doManaged(t, managedRequest(t, http.MethodPost, server.URL+"/admin/accounts", testAdminKey, map[string]any{
+		"name": "Plana Body", "provider": providerPlana, "origin": planaB.URL,
+		"token": "pk-plana-body-token-1234567890", "enabled_models": []string{"nai-diffusion-5-full"},
+	}), http.StatusCreated)["id"].(string)
+
+	// Option A: negative Plana wallet does NOT block large local key budget allocation.
+	doManaged(t, managedRequest(t, http.MethodPost, server.URL+"/admin/keys", testAdminKey, map[string]any{
+		"name": "client-plana-a", "account_id": accA,
+		"allow_fixed_anlas": true, "fixed_anlas_limit": 20000,
+	}), http.StatusCreated)
+	doManaged(t, managedRequest(t, http.MethodPost, server.URL+"/admin/keys", testAdminKey, map[string]any{
+		"name": "client-plana-b", "account_id": accB,
+		"allow_fixed_anlas": true, "fixed_anlas_limit": 300,
+	}), http.StatusCreated)
+	doManaged(t, managedRequest(t, http.MethodPost, server.URL+"/admin/keys", testAdminKey, map[string]any{
+		"name": "client-official", "account_id": defaultAccountID,
+		"allow_fixed_anlas": true, "fixed_anlas_limit": 100,
+	}), http.StatusCreated)
+
+	adminQuota := doManaged(t, managedRequest(t, http.MethodGet, server.URL+"/admin/quota", testAdminKey, nil), http.StatusOK)
+	if subCalls.Load() == 0 {
+		t.Fatal("Plana /user/subscription was not queried")
+	}
+	if adminQuota["known_account_count"] != float64(1) || adminQuota["unknown_balance_account_count"] != float64(0) {
+		t.Fatalf("unexpected official/unknown counts: %v", adminQuota)
+	}
+	if adminQuota["upstream_anlas"] != float64(550) || adminQuota["upstream_opus_purchased_percent"] != float64(100) {
+		t.Fatalf("official quota summary contaminated or missing extra usage: %v", adminQuota)
+	}
+	if adminQuota["plana_account_count"] != float64(2) || adminQuota["plana_known_account_count"] != float64(2) {
+		t.Fatalf("unexpected plana account counts: %v", adminQuota)
+	}
+	if adminQuota["plana_points_total"] != float64(150) || adminQuota["plana_wallet_fen_total"] != float64(1173) {
+		t.Fatalf("unexpected plana totals (points=123.5+26.5=150, fen=-327+1500=1173): %v", adminQuota)
+	}
+	if adminQuota["plana_allocated_anlas"] != float64(20300) || adminQuota["total_allocated_anlas"] != float64(20400) {
+		t.Fatalf("unexpected allocation totals: %v", adminQuota)
+	}
+
+	singleQuota := doManaged(t, managedRequest(t, http.MethodPost, server.URL+"/admin/accounts/"+accA+"/quota/refresh", testAdminKey, nil), http.StatusOK)
+	if singleQuota["upstream_balance_known"] != true || singleQuota["plana_points"] != float64(123.5) || singleQuota["plana_wallet_fen"] != float64(-327) || singleQuota["allocated_anlas"] != float64(20000) {
+		t.Fatalf("unexpected single plana account quota view: %v", singleQuota)
+	}
+}
+
+func TestPlanaNativeRoutesAndHeaderCaptureAndStrip(t *testing.T) {
+	var failSub atomic.Bool
+	var mu sync.Mutex
+	var calls []string
+	planaUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls = append(calls, "plana:"+r.URL.Path)
+		mu.Unlock()
+		if r.URL.Path == "/user/subscription" {
+			if failSub.Load() {
+				http.Error(w, "temporary error", http.StatusBadGateway)
+				return
+			}
+			w.Header().Set("X-Plana-Points", "50.0")
+			w.Header().Set("X-Plana-Balance", "10.00")
+			jsonReply(w, http.StatusOK, map[string]any{"active": true, "tier": 3})
+			return
+		}
+		w.Header().Set("X-Plana-Points", "48.5")
+		w.Header().Set("X-Plana-Balance", "9.95")
+		w.Header().Set("X-Plana-Price", "0.05")
+		switch r.URL.Path {
+		case "/ai/generate-image":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(archiveTestPNG(color.RGBA{B: 255, A: 255}))
+		case "/ai/generate-image-stream":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = w.Write(archiveTestFrame(map[string]any{"image": archiveTestPNG(color.RGBA{G: 255, A: 255})}))
+		case "/ai/upscale":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(archiveTestPNG(color.RGBA{R: 255, A: 255}))
+		case "/ai/encode-vibe":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = w.Write([]byte("vibe-vector"))
+		default:
+			t.Errorf("unexpected route sent to Plana: %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer planaUpstream.Close()
+
+	official := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls = append(calls, "official:"+r.URL.Path)
+		mu.Unlock()
+		if r.URL.Path == "/user/subscription" {
+			jsonReply(w, http.StatusOK, map[string]any{
+				"active": true, "tier": 3,
+				"trainingStepsLeft": map[string]any{"fixedTrainingStepsLeft": 500, "purchasedTrainingSteps": 0},
+				"usage":             map[string]any{"percent": 80, "isNegative": false},
+			})
+			return
+		}
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(archiveTestPNG(color.RGBA{R: 128, A: 255}))
+	}))
+	defer official.Close()
+
+	h, err := NewManaged(ManagedConfig{
+		AdminKey:      testAdminKey,
+		NovelAIToken:  testNAIToken,
+		StatePath:     filepath.Join(t.TempDir(), "keys.json"),
+		ImageUpstream: official.URL,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(h.BeginDrain)
+	server := httptest.NewServer(h)
+	defer server.Close()
+
+	planaID := doManaged(t, managedRequest(t, http.MethodPost, server.URL+"/admin/accounts", testAdminKey, map[string]any{
+		"name": "Plana", "provider": providerPlana, "origin": planaUpstream.URL,
+		"token": "pk-plana-native-token-123456", "enabled_models": []string{"nai-diffusion-5-full", "nai-diffusion-5-curated"},
+		"fallback_account_id": defaultAccountID,
+	}), http.StatusCreated)["id"].(string)
+
+	key := doManaged(t, managedRequest(t, http.MethodPost, server.URL+"/admin/keys", testAdminKey, map[string]any{
+		"name": "plana-client", "account_id": planaID,
+		"allow_fixed_anlas": true, "fixed_anlas_limit": 1000,
+		"allow_opus": true, "opus_limit_images": 10,
+	}), http.StatusCreated)["key"].(string)
+
+	// Native Plana routes: txt2img, stream img2img, V5 upscale (1 Anlas for 832x1216), encode-vibe (2 Anlas), plus /image/* aliases.
+	png832 := base64.StdEncoding.EncodeToString(testEncodedPNG(t, 832, 1216))
+	requests := []struct {
+		path string
+		body map[string]any
+	}{
+		{"/ai/generate-image", map[string]any{"model": "nai-diffusion-5-full", "action": "generate", "parameters": map[string]any{"width": 512, "height": 512, "steps": 12, "n_samples": 1}}},
+		{"/image/ai/generate-image-stream", map[string]any{"model": "nai-diffusion-5-full", "action": "img2img", "parameters": map[string]any{"width": 512, "height": 512, "steps": 12, "n_samples": 1, "image": "img", "strength": 0.5}}},
+		{"/ai/upscale", map[string]any{"model": "nai-diffusion-5-curated", "image": png832, "declared_blur_sigma": 0}},
+		{"/image/ai/encode-vibe", map[string]any{"model": "nai-diffusion-5-full", "image": png832, "information_extracted": 1}},
+	}
+	for _, tc := range requests {
+		resp, err := http.DefaultClient.Do(managedRequest(t, http.MethodPost, server.URL+tc.path, key, tc.body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s returned %d", tc.path, resp.StatusCode)
+		}
+		for _, hName := range []string{"X-Plana-Points", "X-Plana-Balance", "X-Plana-Price"} {
+			if resp.Header.Get(hName) != "" {
+				t.Fatalf("%s leaked upstream header %s=%q", tc.path, hName, resp.Header.Get(hName))
+			}
+		}
+	}
+
+	// Admin quota reflects updated response headers from Plana.
+	qView := doManaged(t, managedRequest(t, http.MethodGet, server.URL+"/admin/accounts/"+planaID+"/quota", testAdminKey, nil), http.StatusOK)
+	if qView["plana_points"] != float64(48.5) || qView["plana_wallet_fen"] != float64(995) || qView["plana_last_price_yuan"] != float64(0.05) {
+		t.Fatalf("admin quota did not update from Plana response headers: %v", qView)
+	}
+
+	// Augment-image and upscaled_enhance still route to the official fallback account.
+	doManaged(t, managedRequest(t, http.MethodPost, server.URL+"/ai/augment-image", key, map[string]any{
+		"image": "data", "req_type": "colorize", "width": 512, "height": 512,
+	}), http.StatusOK)
+	doManaged(t, managedRequest(t, http.MethodPost, server.URL+"/ai/generate-image", key, map[string]any{
+		"model": "nai-diffusion-5-full", "action": "generate",
+		"parameters": map[string]any{"width": 512, "height": 512, "steps": 12, "n_samples": 1, "upscaled_enhance": true, "image": "img", "strength": 0.5},
+	}), http.StatusOK)
+
+	mu.Lock()
+	snapshotCalls := append([]string(nil), calls...)
+	mu.Unlock()
+	if !strings.Contains(strings.Join(snapshotCalls, ","), "official:/ai/augment-image") {
+		t.Fatalf("augment-image did not route to official fallback: %v", snapshotCalls)
+	}
+
+	// Transient /user/subscription failure on Plana must NOT block generation.
+	failSub.Store(true)
+	delete(h.quotas, planaID)
+	delete(h.lastQuotaAttempt, planaID)
+	resp, err := http.DefaultClient.Do(managedRequest(t, http.MethodPost, server.URL+"/ai/generate-image", key, requests[0].body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("transient Plana subscription failure blocked generation: %d", resp.StatusCode)
+	}
+}
+
+func TestDownstreamAllocationVisibility(t *testing.T) {
+	plana := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/user/subscription" {
+			w.Header().Set("X-Plana-Points", "88.0")
+			w.Header().Set("X-Plana-Balance", "12.34")
+			jsonReply(w, http.StatusOK, map[string]any{"active": true, "tier": 3})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer plana.Close()
+
+	h, err := NewManaged(ManagedConfig{AdminKey: testAdminKey, StatePath: filepath.Join(t.TempDir(), "keys.json")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(h.BeginDrain)
+	server := httptest.NewServer(h)
+	defer server.Close()
+
+	planaID := doManaged(t, managedRequest(t, http.MethodPost, server.URL+"/admin/accounts", testAdminKey, map[string]any{
+		"name": "Plana Node", "provider": providerPlana, "origin": plana.URL,
+		"token": "pk-plana-downstream-test-1234", "enabled_models": []string{"nai-diffusion-5-full"},
+	}), http.StatusCreated)["id"].(string)
+
+	clientKey := doManaged(t, managedRequest(t, http.MethodPost, server.URL+"/admin/keys", testAdminKey, map[string]any{
+		"name": "downstream-user", "account_id": planaID,
+		"allow_fixed_anlas": true, "fixed_anlas_limit": 25000,
+		"allow_purchased_anlas": true, "purchased_anlas_limit": 500,
+	}), http.StatusCreated)["key"].(string)
+
+	for _, path := range []string{"/quota", "/user/subscription"} {
+		resp, err := http.DefaultClient.Do(managedRequest(t, http.MethodGet, server.URL+path, clientKey, nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s returned %d: %s", path, resp.StatusCode, body)
+		}
+		if resp.Header.Get("X-Proxy-Allocated-Anlas") != "25500" || resp.Header.Get("X-Proxy-Remaining-Anlas") != "25500" {
+			t.Fatalf("%s missing allocation headers: allocated=%q remaining=%q", path, resp.Header.Get("X-Proxy-Allocated-Anlas"), resp.Header.Get("X-Proxy-Remaining-Anlas"))
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(body, &payload); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(body), "12.34") || strings.Contains(string(body), "wallet") {
+			t.Fatalf("%s leaked upstream wallet info to client: %s", path, body)
+		}
+		if path == "/quota" {
+			if payload["allocated_anlas"] != float64(25500) || payload["account_provider"] != providerPlana || payload["account_name"] != "Plana Node" {
+				t.Fatalf("/quota missing allocation/provider info: %v", payload)
+			}
+		} else {
+			steps := payload["trainingStepsLeft"].(map[string]any)
+			if steps["fixedTrainingStepsLeft"] != float64(25000) || steps["purchasedTrainingSteps"] != float64(500) {
+				t.Fatalf("/user/subscription truncated finite budget >10000: %v", steps)
+			}
+			alloc := payload["proxy_allocation"].(map[string]any)
+			if payload["balance_source"] != "local_budget_upstream_plana" || payload["allocated_anlas"] != float64(25500) || alloc["account_provider"] != providerPlana || alloc["remaining_anlas"] != float64(25500) {
+				t.Fatalf("/user/subscription missing proxy_allocation details: %v", payload)
+			}
+		}
+	}
+}
+
+func TestNAIv125ProtocolUpgrades(t *testing.T) {
+	// 1. V5 Director references up to 16; V4.5 stays at 10.
+	mkRefs := func(n int) []string {
+		out := make([]string, n)
+		for i := range out {
+			out[i] = "ref"
+		}
+		return out
+	}
+	v5Body, _ := json.Marshal(map[string]any{
+		"model": "nai-diffusion-5-full", "action": "generate",
+		"parameters": map[string]any{"width": 832, "height": 1216, "steps": 28, "n_samples": 1, "director_reference_images": mkRefs(16)},
+	})
+	cost16, err := estimateJob("/ai/generate-image", v5Body, "application/json")
+	if err != nil || cost16.FormulaAnlas != 110 { // 30 base + 16*5 = 110
+		t.Fatalf("expected V5 16 Director refs cost=110, got cost=%+v err=%v", cost16, err)
+	}
+	v5Body17, _ := json.Marshal(map[string]any{
+		"model": "nai-diffusion-5-full", "action": "generate",
+		"parameters": map[string]any{"width": 832, "height": 1216, "steps": 28, "n_samples": 1, "director_reference_images": mkRefs(17)},
+	})
+	if _, err := estimateJob("/ai/generate-image", v5Body17, "application/json"); err == nil {
+		t.Fatal("accepted 17 Director refs on V5")
+	}
+	v45Body11, _ := json.Marshal(map[string]any{
+		"model": "nai-diffusion-4-5-full", "action": "generate",
+		"parameters": map[string]any{"width": 832, "height": 1216, "steps": 28, "n_samples": 1, "director_reference_images": mkRefs(11)},
+	})
+	if _, err := estimateJob("/ai/generate-image", v45Body11, "application/json"); err == nil {
+		t.Fatal("accepted 11 Director refs on V4.5")
+	}
+
+	// 2. V5 Upscale tiered pricing (1-4 Anlas) + pixel limit + multipart.
+	for _, tc := range []struct {
+		w, h    int
+		formula int64
+		hold    int64
+		wantErr bool
+	}{
+		{832, 1216, 1, 7, false},
+		{1280, 1280, 2, 8, false},
+		{1536, 1536, 3, 9, false},
+		{1536, 2048, 4, 10, false},
+		{2048, 2048, 0, 0, true},
+	} {
+		pngBytes := testEncodedPNG(t, tc.w, tc.h)
+		reqJSON, _ := json.Marshal(map[string]any{
+			"image":               base64.StdEncoding.EncodeToString(pngBytes),
+			"model":               "nai-diffusion-5-curated",
+			"declared_blur_sigma": 0,
+		})
+		cost, err := estimateJob("/ai/upscale", reqJSON, "application/json")
+		if (err != nil) != tc.wantErr {
+			t.Fatalf("upscale %dx%d err=%v wantErr=%t", tc.w, tc.h, err, tc.wantErr)
+		}
+		if !tc.wantErr && (cost.FormulaAnlas != tc.formula || cost.Full != tc.hold) {
+			t.Fatalf("upscale %dx%d cost=%+v want formula=%d hold=%d", tc.w, tc.h, cost, tc.formula, tc.hold)
+		}
+		if !tc.wantErr {
+			partReq, _ := json.Marshal(map[string]any{"image": "src", "model": "nai-diffusion-5-curated"})
+			mpBody, mpCT := managedMultipartBody(t,
+				multipartPart{name: "src", contentType: "image/png", data: pngBytes},
+				multipartPart{name: "request", contentType: "application/json", data: partReq},
+			)
+			mpCost, mpErr := estimateJob("/image/ai/upscale", mpBody, mpCT)
+			if mpErr != nil || mpCost.FormulaAnlas != tc.formula || mpCost.Full != tc.hold {
+				t.Fatalf("multipart upscale %dx%d cost=%+v err=%v", tc.w, tc.h, mpCost, mpErr)
+			}
+		}
+	}
+
+	// 3. Inpaint strength fallback via inpaintImg2ImgStrength / img2img.strength.
+	inpaintFallbackBody, _ := json.Marshal(map[string]any{
+		"model": "nai-diffusion-5-full-inpainting", "action": "infill",
+		"parameters": map[string]any{
+			"width": 1024, "height": 1536, "steps": 28, "n_samples": 1,
+			"image": "src", "mask": "mask", "inpaintImg2ImgStrength": 0.5,
+		},
+	})
+	inpaintCost, err := estimateJob("/ai/generate-image", inpaintFallbackBody, "application/json")
+	if err != nil || inpaintCost.FormulaAnlas != 23 { // ceil(45 * 0.5) = 23
+		t.Fatalf("inpaintImg2ImgStrength fallback cost=%+v err=%v", inpaintCost, err)
+	}
+
+	// 4. V5 Opus Extra Usage (purchasedPercent) & pk- log redaction.
+	var opusPercent, purchasedPercent float64
+	var opusNeg bool
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/user/subscription" {
+			jsonReply(w, http.StatusOK, map[string]any{
+				"active": true, "tier": 3,
+				"trainingStepsLeft": map[string]any{"fixedTrainingStepsLeft": 100, "purchasedTrainingSteps": 0},
+				"usage": map[string]any{
+					"percent":          opusPercent,
+					"isNegative":       opusNeg,
+					"purchasedPercent": purchasedPercent,
+				},
+			})
+			return
+		}
+		if r.Header.Get("X-Correlation-Id") == "leak-pk" {
+			http.Error(w, "invalid pk-secretkey1234567890", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(archiveTestPNG(color.White))
+	}))
+	defer upstream.Close()
+
+	h, err := NewManaged(ManagedConfig{
+		AdminKey:      testAdminKey,
+		NovelAIToken:  testNAIToken,
+		StatePath:     filepath.Join(t.TempDir(), "keys.json"),
+		ImageUpstream: upstream.URL,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(h.BeginDrain)
+	server := httptest.NewServer(h)
+	defer server.Close()
+
+	opusOnlyKey := doManaged(t, managedRequest(t, http.MethodPost, server.URL+"/admin/keys", testAdminKey, map[string]any{
+		"name": "opus-extra", "account_id": defaultAccountID,
+		"allow_opus": true, "opus_limit_images": 10,
+	}), http.StatusCreated)["key"].(string)
+
+	// Base 0% (negative) + purchasedPercent 100% -> allowed as Opus free.
+	opusPercent, opusNeg, purchasedPercent = 0, true, 100
+	delete(h.quotas, defaultAccountID)
+	delete(h.lastQuotaAttempt, defaultAccountID)
+	genBody := map[string]any{
+		"model": "nai-diffusion-5-full", "action": "generate",
+		"parameters": map[string]any{"width": 832, "height": 1216, "steps": 28, "n_samples": 1},
+	}
+	resp, err := http.DefaultClient.Do(managedRequest(t, http.MethodPost, server.URL+"/ai/generate-image", opusOnlyKey, genBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("extra usage (purchasedPercent=100) should allow V5 Opus generation, got %d", resp.StatusCode)
+	}
+
+	// Base 2% + purchasedPercent 3% (non-negative) -> still blocked as low allowance.
+	delete(h.quotas, defaultAccountID)
+	delete(h.lastQuotaAttempt, defaultAccountID)
+	opusPercent, opusNeg, purchasedPercent = 2, false, 3
+	resp2, err := http.DefaultClient.Do(managedRequest(t, http.MethodPost, server.URL+"/ai/generate-image", opusOnlyKey, genBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusPaymentRequired {
+		t.Fatalf("low base + low purchasedPercent should fail with 402, got %d", resp2.StatusCode)
+	}
+
+	// Log redacts pk- keys and records infill action.
+	opusPercent, opusNeg, purchasedPercent = 80, false, 0
+	delete(h.quotas, defaultAccountID)
+	delete(h.lastQuotaAttempt, defaultAccountID)
+	leakReq := managedRequest(t, http.MethodPost, server.URL+"/ai/generate-image", opusOnlyKey, map[string]any{
+		"model": "nai-diffusion-5-full-inpainting", "action": "infill",
+		"parameters": map[string]any{"width": 832, "height": 1216, "steps": 28, "n_samples": 1, "image": "a", "mask": "b"},
+	})
+	leakReq.Header.Set("X-Correlation-Id", "leak-pk")
+	leakResp, err := http.DefaultClient.Do(leakReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = leakResp.Body.Close()
+	if release, waitErr := h.enter(context.Background(), "", "wait log", -1); waitErr == nil {
+		release()
+	}
+	logsView := doManaged(t, managedRequest(t, http.MethodGet, server.URL+"/admin/logs?limit=5", testAdminKey, nil), http.StatusOK)
+	items := logsView["items"].([]any)
+	latestLog := items[0].(map[string]any)
+	if latestLog["action"] != "infill" || strings.Contains(latestLog["error"].(string), "pk-secretkey1234567890") || !strings.Contains(latestLog["error"].(string), "[redacted]") {
+		t.Fatalf("unexpected log sanitization or action: %v", latestLog)
+	}
+}

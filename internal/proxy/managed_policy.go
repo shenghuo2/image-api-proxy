@@ -91,7 +91,7 @@ type reservation struct {
 func chooseReservation(k clientKey, cost jobCost, q *quotaSnapshot) (reservation, error) {
 	var hold reservation
 	paid := cost.Full
-	if q.UnknownBalance {
+	if q.LocalBudgetOnly {
 		paid = cost.FormulaAnlas
 		if paid <= 0 {
 			return hold, errors.New("route is unavailable for this upstream")
@@ -111,11 +111,11 @@ func chooseReservation(k clientKey, cost jobCost, q *quotaSnapshot) (reservation
 			if !q.Official.OpusKnown {
 				return hold, errors.New("Opus allowance unavailable")
 			}
-			if !q.Official.OpusNegative {
-				if q.projectedOpusPercent() <= 5 {
-					return hold, errors.New("Opus allowance too low to classify safely")
-				}
+			hasExtra := q.Official.OpusPurchasedPercent >= 5
+			if hasExtra || (!q.Official.OpusNegative && q.projectedOpusPercent() > 5) {
 				free = true
+			} else if !q.Official.OpusNegative {
+				return hold, errors.New("Opus allowance too low to classify safely")
 			}
 		}
 		if free {

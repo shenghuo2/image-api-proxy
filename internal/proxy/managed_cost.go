@@ -2,14 +2,20 @@ package proxy
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	_ "image/jpeg"
+	_ "image/png"
 	"io"
 	"math"
 	"mime"
 	"mime/multipart"
 	"strings"
+
+	_ "golang.org/x/image/webp"
 )
 
 // Keep the existing maximum area while allowing portrait and landscape dimensions.
@@ -18,6 +24,7 @@ const maxGenerationPixels = 2048 * 2048
 // NAI 5 Full Medium uses a fixed schedule and a distinct step coefficient.
 const nai5MediumSteps = 14
 const nai5MediumStepFactor = 1 / 1.06521739
+const maxV5UpscaleSourcePixels = 1024 * 3072
 
 type jobCost struct {
 	Full             int64
@@ -40,9 +47,9 @@ func estimateJob(path string, body []byte, contentType string) (jobCost, error) 
 	}
 	switch path {
 	case "/ai/encode-vibe", "/image/ai/encode-vibe":
-		return jobCost{Full: 2}, nil
+		return jobCost{Full: 2, FormulaAnlas: 2}, nil
 	case "/ai/upscale", "/image/ai/upscale":
-		return jobCost{Full: 200}, nil
+		return estimateUpscaleCost(body, contentType, request)
 	case "/ai/augment-image", "/image/ai/augment-image":
 		var payload struct {
 			Image  string `json:"image"`
@@ -74,13 +81,17 @@ func estimateJob(path string, body []byte, contentType string) (jobCost, error) 
 		Image      json.RawMessage `json:"image"`
 		Mask       json.RawMessage `json:"mask"`
 		Parameters struct {
-			Width            int               `json:"width"`
-			Height           int               `json:"height"`
-			Steps            int               `json:"steps"`
-			Samples          int               `json:"n_samples"`
-			Image            json.RawMessage   `json:"image"`
-			Mask             json.RawMessage   `json:"mask"`
-			Strength         *float64          `json:"strength"`
+			Width                  int               `json:"width"`
+			Height                 int               `json:"height"`
+			Steps                  int               `json:"steps"`
+			Samples                int               `json:"n_samples"`
+			Image                  json.RawMessage   `json:"image"`
+			Mask                   json.RawMessage   `json:"mask"`
+			Strength               *float64          `json:"strength"`
+			InpaintImg2ImgStrength *float64          `json:"inpaintImg2ImgStrength"`
+			Img2Img                *struct {
+				Strength *float64 `json:"strength"`
+			} `json:"img2img"`
 			UpscaledEnhance  bool              `json:"upscaled_enhance"`
 			Vibes            []json.RawMessage `json:"reference_image_multiple"`
 			VibesCached      []json.RawMessage `json:"reference_image_multiple_cached"`
@@ -99,7 +110,15 @@ func estimateJob(path string, body []byte, contentType string) (jobCost, error) 
 	// The relay capability covers img2img/infill on the generation endpoints.
 	// Enhance and unknown actions still require the official fallback.
 	requiresOfficial := p.UpscaledEnhance || (payload.Action != "" && payload.Action != "generate" && payload.Action != "img2img" && payload.Action != "infill")
-	if p.Strength != nil && (*p.Strength < 0 || *p.Strength > 1) {
+	strength := p.Strength
+	if strength == nil && (payload.Action == "infill" || strings.HasSuffix(payload.Model, "-inpainting")) {
+		if p.InpaintImg2ImgStrength != nil {
+			strength = p.InpaintImg2ImgStrength
+		} else if p.Img2Img != nil && p.Img2Img.Strength != nil {
+			strength = p.Img2Img.Strength
+		}
+	}
+	if strength != nil && (*strength < 0 || *strength > 1) {
 		return jobCost{}, errors.New("unsupported image strength")
 	}
 	vibeCount := len(p.Vibes) + len(p.VibesCached)
@@ -121,8 +140,13 @@ func estimateJob(path string, body []byte, contentType string) (jobCost, error) 
 	if p.Samples < 1 || p.Samples > 4 {
 		return jobCost{}, errors.New("generation n_samples must be between 1 and 4")
 	}
-	if vibeCount > 16 || referenceCount > 10 {
-		return jobCost{}, errors.New("generation supports at most 16 Vibe and 10 Director references")
+	v5 := strings.HasPrefix(payload.Model, "nai-diffusion-5")
+	maxRefs := 10
+	if v5 {
+		maxRefs = 16
+	}
+	if vibeCount > 16 || referenceCount > maxRefs {
+		return jobCost{}, fmt.Errorf("generation supports at most 16 Vibe and %d Director references", maxRefs)
 	}
 	pixels := float64(p.Width * p.Height)
 	stepFactor := 1.0
@@ -130,13 +154,12 @@ func estimateJob(path string, body []byte, contentType string) (jobCost, error) 
 		stepFactor = nai5MediumStepFactor
 	}
 	base := math.Ceil(2.951823174884865e-6*pixels + 5.753298233447344e-7*pixels*float64(p.Steps)*stepFactor)
-	v5 := strings.HasPrefix(payload.Model, "nai-diffusion-5")
 	if v5 {
 		base = math.Ceil(base * 1.5)
 	}
 	base = math.Max(2, base)
-	if imageOperation && p.Strength != nil {
-		base = math.Max(2, math.Ceil(base**p.Strength))
+	if imageOperation && strength != nil {
+		base = math.Max(2, math.Ceil(base**strength))
 	}
 	extra := max(0, vibeCount-4)*2 + referenceCount*5
 	extraHold := int64(0)
@@ -157,6 +180,88 @@ func estimateJob(path string, body []byte, contentType string) (jobCost, error) 
 		ImageOperation:   imageOperation,
 		RequiresOfficial: requiresOfficial,
 	}, nil
+}
+
+func estimateUpscaleCost(body []byte, contentType string, request []byte) (jobCost, error) {
+	var payload struct {
+		Image string `json:"image"`
+		Model string `json:"model"`
+	}
+	if err := json.Unmarshal(request, &payload); err != nil {
+		return jobCost{}, errors.New("invalid upscale request")
+	}
+	if payload.Model != "nai-diffusion-5-full" && payload.Model != "nai-diffusion-5-curated" {
+		return jobCost{Full: 200, FormulaAnlas: 4, Model: payload.Model}, nil
+	}
+	var price int64 = 4
+	if rawImage, ok := decodeUpscaleImageBytes(body, contentType, payload.Image); ok {
+		if cfg, _, err := image.DecodeConfig(bytes.NewReader(rawImage)); err == nil && cfg.Width > 0 && cfg.Height > 0 {
+			if cfg.Width > maxV5UpscaleSourcePixels/cfg.Height {
+				return jobCost{}, fmt.Errorf("upscale source exceeds maximum %d pixels", maxV5UpscaleSourcePixels)
+			}
+			pixels := cfg.Width * cfg.Height
+			switch {
+			case pixels <= 1048576:
+				price = 1
+			case pixels <= 1747627:
+				price = 2
+			case pixels <= 2446678:
+				price = 3
+			default:
+				price = 4
+			}
+		}
+	}
+	return jobCost{
+		Full:         int64(math.Ceil(float64(price)*1.2)) + 5,
+		FormulaAnlas: price,
+		Model:        payload.Model,
+		V5:           true,
+	}, nil
+}
+
+func decodeUpscaleImageBytes(body []byte, contentType, field string) ([]byte, bool) {
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(contentType)), "multipart/") {
+		partName := field
+		if partName == "" {
+			partName = "image"
+		}
+		if raw, ok := readMultipartPart(body, contentType, partName); ok && len(raw) > 0 {
+			return raw, true
+		}
+	}
+	encoded := strings.TrimSpace(field)
+	if encoded == "" {
+		return nil, false
+	}
+	if idx := strings.Index(encoded, ";base64,"); idx >= 0 {
+		encoded = encoded[idx+len(";base64,"):]
+	}
+	if raw, err := base64.StdEncoding.DecodeString(encoded); err == nil && len(raw) > 0 {
+		return raw, true
+	}
+	if raw, err := base64.RawStdEncoding.DecodeString(encoded); err == nil && len(raw) > 0 {
+		return raw, true
+	}
+	return nil, false
+}
+
+func readMultipartPart(body []byte, contentType, name string) ([]byte, bool) {
+	mediaType, params, err := mime.ParseMediaType(contentType)
+	if err != nil || mediaType != "multipart/form-data" || params["boundary"] == "" {
+		return nil, false
+	}
+	reader := multipart.NewReader(bytes.NewReader(body), params["boundary"])
+	for {
+		part, err := reader.NextPart()
+		if err != nil {
+			return nil, false
+		}
+		if part.FormName() == name {
+			data, readErr := io.ReadAll(part)
+			return data, readErr == nil
+		}
+	}
 }
 
 func hasImageInput(value json.RawMessage) bool {

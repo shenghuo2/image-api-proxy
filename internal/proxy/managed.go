@@ -17,6 +17,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -281,20 +282,23 @@ func (h *ManagedHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 type upstreamQuota struct {
-	Fixed              int64
-	Purchased          int64
-	Tier               int
-	Active             bool
-	Grace              bool
-	Usage              json.RawMessage
-	OpusPercent        float64
-	OpusKnown          bool
-	OpusNegative       bool
-	NextPercentSeconds int64
+	Fixed                int64
+	Purchased            int64
+	Tier                 int
+	Active               bool
+	Grace                bool
+	Usage                json.RawMessage
+	OpusPercent          float64
+	OpusPurchasedPercent float64
+	OpusKnown            bool
+	OpusNegative         bool
+	NextPercentSeconds   int64
+	Plana                *planaBalance
 }
 
 type quotaSnapshot struct {
 	Official             upstreamQuota
+	LocalBudgetOnly      bool
 	UnknownBalance       bool
 	Fixed                int64
 	Purchased            int64
@@ -326,14 +330,40 @@ func (h *ManagedHandler) currentQuota(ctx context.Context, accountID string, for
 		return nil, err
 	}
 	if account.provider() == providerNewAPI {
-		return &quotaSnapshot{UnknownBalance: true,
+		return &quotaSnapshot{LocalBudgetOnly: true, UnknownBalance: true,
 			Official: upstreamQuota{Active: true, Tier: 3}, Refreshed: time.Now()}, nil
 	}
 	now := time.Now()
+	refreshFloor := min(30*time.Second, h.quotaTTL)
+	if account.provider() == providerPlana {
+		if q := h.quotas[accountID]; q != nil && now.Sub(q.Refreshed) < h.quotaTTL && !force {
+			return q, nil
+		}
+		if q := h.quotas[accountID]; force && q != nil && now.Sub(q.Refreshed) < refreshFloor {
+			return q, nil
+		}
+		planaFallback := func() *quotaSnapshot {
+			if q := h.quotas[accountID]; q != nil {
+				return q
+			}
+			return &quotaSnapshot{LocalBudgetOnly: true, UnknownBalance: true,
+				Official: upstreamQuota{Active: true, Tier: 3}, Refreshed: now}
+		}
+		_, adminFetching := h.adminQuotaFetching.Load(accountID)
+		if attempt := h.lastQuotaAttempt[accountID]; !attempt.IsZero() && now.Sub(attempt) < refreshFloor && !adminFetching {
+			return planaFallback(), nil
+		}
+		h.lastQuotaAttempt[accountID] = now
+		quota, err := h.fetchPlanaQuota(ctx, account.Origin, token)
+		if err != nil {
+			slog.Warn("plana upstream quota refresh failed", "account_id", accountID, "error", err)
+			return planaFallback(), nil
+		}
+		return h.publishPlanaQuota(accountID, quota, time.Now()), nil
+	}
 	if q := h.quotas[accountID]; q != nil && now.Sub(q.Refreshed) < h.quotaTTL && !force {
 		return h.predictQuota(accountID, q, now)
 	}
-	refreshFloor := min(30*time.Second, h.quotaTTL)
 	if q := h.quotas[accountID]; force && q != nil && now.Sub(q.Refreshed) < refreshFloor {
 		return q, nil
 	}
@@ -402,10 +432,10 @@ func (h *ManagedHandler) accountCandidatesForJob(k clientKey, path string, cost 
 	available := make([]upstreamAccount, 0, len(accounts))
 	seen := make(map[string]bool)
 	for _, account := range accounts {
-		if account.provider() == providerNewAPI {
+		if account.isRelay() {
 			supported := account.supports(path, cost.Model)
 			// Model switches remain permissions for generation, including image operations.
-			if cost.Model != "" && !supported {
+			if cost.Model != "" && !account.supportsModel(cost.Model) {
 				continue
 			}
 			allowHighStepFallback := account.FallbackHighSteps && k.AllowFallbackHighSteps
@@ -453,11 +483,12 @@ func (h *ManagedHandler) quotaForKey(ctx context.Context, k clientKey) (*quotaSn
 	}
 	if keyAccountID(k) != poolAccountID {
 		q, err := h.currentQuota(ctx, accounts[0].ID, false)
-		if err == nil && q.UnknownBalance && k.AllowOpus {
+		if err == nil && (q.LocalBudgetOnly || q.UnknownBalance) && k.AllowOpus {
 			for _, fallback := range h.opusAccountCandidates(k) {
 				if official, fallbackErr := h.currentQuota(ctx, fallback.ID, false); fallbackErr == nil {
 					combined := *official
-					combined.UnknownBalance = true
+					combined.LocalBudgetOnly = true
+					combined.UnknownBalance = q.UnknownBalance
 					return &combined, nil
 				}
 			}
@@ -473,8 +504,11 @@ func (h *ManagedHandler) quotaForKey(ctx context.Context, k clientKey) (*quotaSn
 			firstErr = err
 			continue
 		}
-		if q.UnknownBalance {
-			combined.UnknownBalance = true
+		if q.LocalBudgetOnly || q.UnknownBalance {
+			combined.LocalBudgetOnly = true
+			if q.UnknownBalance {
+				combined.UnknownBalance = true
+			}
 			continue
 		}
 		combined.Fixed += q.Fixed
@@ -501,7 +535,7 @@ func (h *ManagedHandler) quotaForKey(ctx context.Context, k clientKey) (*quotaSn
 		}
 	}
 	if combined.Refreshed.IsZero() {
-		if combined.UnknownBalance {
+		if combined.LocalBudgetOnly || combined.UnknownBalance {
 			combined.Refreshed = time.Now()
 			combined.Official.Active = true
 			combined.Official.Tier = 3
@@ -547,12 +581,24 @@ func (h *ManagedHandler) fetchQuota(ctx context.Context, token string) (upstream
 	}
 	quota := upstreamQuota{Fixed: *data.Steps.Fixed, Purchased: *data.Steps.Purchased,
 		Tier: data.Tier, Active: data.Active, Grace: data.Grace, Usage: data.Usage}
-	var usage struct {
-		Percent     *float64 `json:"percent"`
-		Negative    bool     `json:"isNegative"`
-		NextPercent *float64 `json:"timeUntilNextPercent"`
+	parseUpstreamUsage(data.Usage, &quota)
+	return quota, nil
+}
+
+func parseUpstreamUsage(raw json.RawMessage, quota *upstreamQuota) {
+	if len(raw) == 0 {
+		return
 	}
-	if len(data.Usage) > 0 && json.Unmarshal(data.Usage, &usage) == nil && usage.Percent != nil && !math.IsNaN(*usage.Percent) && !math.IsInf(*usage.Percent, 0) && *usage.Percent >= 0 && *usage.Percent <= 100 {
+	var usage struct {
+		Percent          *float64 `json:"percent"`
+		Negative         bool     `json:"isNegative"`
+		NextPercent      *float64 `json:"timeUntilNextPercent"`
+		PurchasedPercent *float64 `json:"purchasedPercent"`
+	}
+	if json.Unmarshal(raw, &usage) != nil {
+		return
+	}
+	if usage.Percent != nil && !math.IsNaN(*usage.Percent) && !math.IsInf(*usage.Percent, 0) && *usage.Percent >= 0 && *usage.Percent <= 100 {
 		quota.OpusPercent = *usage.Percent
 		quota.OpusKnown = true
 		quota.OpusNegative = usage.Negative
@@ -560,7 +606,9 @@ func (h *ManagedHandler) fetchQuota(ctx context.Context, token string) (upstream
 			quota.NextPercentSeconds = int64(math.Ceil(*usage.NextPercent))
 		}
 	}
-	return quota, nil
+	if usage.PurchasedPercent != nil && !math.IsNaN(*usage.PurchasedPercent) && !math.IsInf(*usage.PurchasedPercent, 0) && *usage.PurchasedPercent >= 0 && *usage.PurchasedPercent <= 1000 {
+		quota.OpusPurchasedPercent = *usage.PurchasedPercent
+	}
 }
 
 func jsonReply(w http.ResponseWriter, status int, value any) {
@@ -581,11 +629,42 @@ func (h *ManagedHandler) serveClientQuota(w http.ResponseWriter, r *http.Request
 			view := h.viewKey(latest)
 			view.QueueLength = h.queueLength()
 			view.KeyQueueLength = h.keyQueueLength(key.ID)
+			w.Header().Set("X-Proxy-Allocated-Anlas", strconv.FormatInt(view.AllocatedAnlas, 10))
+			w.Header().Set("X-Proxy-Remaining-Anlas", strconv.FormatInt(view.RemainingAnlas, 10))
 			jsonReply(w, http.StatusOK, view)
 			return
 		}
 	}
 	http.Error(w, "key unavailable", http.StatusUnauthorized)
+}
+
+func (h *ManagedHandler) proxyAllocationView(k clientKey) map[string]any {
+	view := h.viewKey(k)
+	return map[string]any{
+		"account_id":                  view.AccountID,
+		"account_name":                view.AccountName,
+		"account_provider":            view.AccountProvider,
+		"allow_fixed_anlas":           view.AllowFixed,
+		"fixed_anlas_limit":           view.FixedLimit,
+		"fixed_anlas_spent":           view.FixedSpent,
+		"fixed_anlas_pending":         view.FixedPending,
+		"fixed_anlas_remaining":       view.FixedRemaining,
+		"allow_purchased_anlas":       view.AllowPurchased,
+		"purchased_anlas_limit":       view.PurchasedLimit,
+		"purchased_anlas_spent":       view.PurchasedSpent,
+		"purchased_anlas_pending":     view.PurchasedPending,
+		"purchased_anlas_remaining":   view.PurchasedRemaining,
+		"allocated_anlas":             view.AllocatedAnlas,
+		"spent_anlas":                 view.SpentAnlas,
+		"pending_anlas":               view.PendingAnlas,
+		"remaining_anlas":             view.RemainingAnlas,
+		"allow_opus":                  view.AllowOpus,
+		"opus_limit_mode":             view.OpusLimitMode,
+		"opus_effective_limit_images": view.OpusEffectiveLimit,
+		"opus_used_images":            view.OpusUsed,
+		"opus_pending_images":         view.OpusPending,
+		"opus_remaining_images":       view.OpusRemaining,
+	}
 }
 
 func (h *ManagedHandler) serveSubscription(w http.ResponseWriter, r *http.Request, key clientKey) {
@@ -610,11 +689,23 @@ func (h *ManagedHandler) serveSubscription(w http.ResponseWriter, r *http.Reques
 		if latest.ID == key.ID && latest.Hash == current.Hash && !latest.Revoked {
 			fixed, purchased := min(fixedRemaining(latest), q.Fixed), min(purchasedRemaining(latest), q.Purchased)
 			balanceSource := "upstream_projection"
-			if q.UnknownBalance {
-				fixed = min(fixedRemaining(latest), 10000)
-				purchased = min(purchasedRemaining(latest), 10000-fixed)
+			if q.LocalBudgetOnly || q.UnknownBalance {
+				fixed = fixedRemaining(latest)
+				if fixed == math.MaxInt64 {
+					fixed = 10000
+				}
+				purchased = purchasedRemaining(latest)
+				if purchased == math.MaxInt64 {
+					purchased = max(0, 10000-fixed)
+				}
 				balanceSource = "local_budget_upstream_unknown"
+				if q.Official.Plana != nil && q.Official.Plana.Known {
+					balanceSource = "local_budget_upstream_plana"
+				}
 			}
+			allocation := h.proxyAllocationView(latest)
+			w.Header().Set("X-Proxy-Allocated-Anlas", strconv.FormatInt(allocatedAnlas(latest), 10))
+			w.Header().Set("X-Proxy-Remaining-Anlas", strconv.FormatInt(remaining(latest), 10))
 			jsonReply(w, http.StatusOK, map[string]any{
 				"active": q.Official.Active, "isGracePeriod": q.Official.Grace,
 				"tier": q.Official.Tier,
@@ -622,8 +713,10 @@ func (h *ManagedHandler) serveSubscription(w http.ResponseWriter, r *http.Reques
 					"fixedTrainingStepsLeft": fixed,
 					"purchasedTrainingSteps": purchased,
 				},
-				"usage":          projectedUsage(q, h.opusRemainingForSubscription(latest)),
-				"balance_source": balanceSource,
+				"usage":            projectedUsage(q, h.opusRemainingForSubscription(latest)),
+				"balance_source":   balanceSource,
+				"allocated_anlas":  allocatedAnlas(latest),
+				"proxy_allocation": allocation,
 			})
 			return
 		}
@@ -746,11 +839,12 @@ func (h *ManagedHandler) executeJob(w http.ResponseWriter, r *http.Request, key 
 		if candidateHold.Opus > 0 {
 			states := h.store.opusSnapshot()
 			state, known := states[account.ID]
-			if opusMode(current) == "percent" && (!candidate.Official.OpusKnown || !known || h.opusAvailable(current, account.ID) < candidateHold.Opus) {
+			hasExtra := cost.V5 && candidate.Official.OpusPurchasedPercent >= 5
+			if opusMode(current) == "percent" && !hasExtra && (!candidate.Official.OpusKnown || !known || h.opusAvailable(current, account.ID) < candidateHold.Opus) {
 				reservationErr = errors.New("Opus quota unavailable for key on account")
 				continue
 			}
-			if known && opusMode(current) == "images" && state.Projected-opusAllocated(h.store.snapshot(), account.ID) < candidateHold.Opus*opusUnit {
+			if known && opusMode(current) == "images" && !hasExtra && state.Projected-opusAllocated(h.store.snapshot(), account.ID) < candidateHold.Opus*opusUnit {
 				reservationErr = errors.New("unallocated Opus quota unavailable")
 				continue
 			}
@@ -778,13 +872,25 @@ func (h *ManagedHandler) executeJob(w http.ResponseWriter, r *http.Request, key 
 	}
 	imageProxy := h.image
 	upstreamHost := h.imageURL.Host
-	if selectedAccount.provider() == providerNewAPI {
+	if selectedAccount.isRelay() {
 		origin, err := parseUpstream(selectedAccount.Origin)
 		if err != nil {
 			http.Error(w, "upstream origin unavailable", http.StatusBadGateway)
 			return
 		}
 		imageProxy = newReverseProxy(origin, "/image", h.transport)
+		if selectedAccount.provider() == providerPlana {
+			baseModify := imageProxy.ModifyResponse
+			accountID := selectedAccount.ID
+			imageProxy.ModifyResponse = func(response *http.Response) error {
+				h.applyPlanaResponseBalance(accountID, response.Header)
+				stripPlanaHeaders(response.Header)
+				if baseModify != nil {
+					return baseModify(response)
+				}
+				return nil
+			}
+		}
 		upstreamHost = origin.Host
 	}
 	trace.selected(selectedAccount, upstreamHost, selectedAccount.provider(), token, hold, cost)
@@ -793,17 +899,18 @@ func (h *ManagedHandler) executeJob(w http.ResponseWriter, r *http.Request, key 
 		for i := range keys {
 			if keys[i].ID == key.ID && keys[i].Hash == currentKey.Hash && !keys[i].Revoked && (!cost.MultiImage || (h.settings.snapshot().AllowMultiImage && keys[i].AllowMultiImage)) && fixedRemaining(keys[i]) >= hold.Fixed && purchasedRemaining(keys[i]) >= hold.Purchased && opusRemaining(keys[i]) >= hold.Opus {
 				if hold.Opus > 0 {
+					hasExtra := cost.V5 && q.Official.OpusPurchasedPercent >= 5
 					state, known := states[selectedAccount.ID]
 					if opusMode(keys[i]) == "percent" {
 						bucket := bucketFor(&keys[i], selectedAccount.ID)
-						if !known || !bucket.Seeded || bucket.Balance < hold.Opus*opusUnit {
+						if !known || !bucket.Seeded || (!hasExtra && bucket.Balance < hold.Opus*opusUnit) {
 							return nil, errors.New("Opus quota unavailable for key on account")
 						}
-						bucket.Balance -= hold.Opus * opusUnit
+						bucket.Balance = max(0, bucket.Balance-hold.Opus*opusUnit)
 						bucket.Pending += hold.Opus
 						keys[i].OpusBuckets[selectedAccount.ID] = bucket
 					} else if known {
-						if state.Projected-opusAllocated(keys, selectedAccount.ID) < hold.Opus*opusUnit {
+						if !hasExtra && state.Projected-opusAllocated(keys, selectedAccount.ID) < hold.Opus*opusUnit {
 							return nil, errors.New("unallocated Opus quota unavailable")
 						}
 						bucket := bucketFor(&keys[i], selectedAccount.ID)
@@ -811,10 +918,10 @@ func (h *ManagedHandler) executeJob(w http.ResponseWriter, r *http.Request, key 
 						keys[i].OpusBuckets[selectedAccount.ID] = bucket
 					}
 					if known {
-						if state.Projected < hold.Opus*opusUnit {
+						if !hasExtra && state.Projected < hold.Opus*opusUnit {
 							return nil, errors.New("upstream Opus quota unavailable")
 						}
-						state.Projected -= hold.Opus * opusUnit
+						state.Projected = max(0, state.Projected-hold.Opus*opusUnit)
 						states[selectedAccount.ID] = state
 						value := float64(state.Projected) * 100 / float64(opusFullUnits)
 						projectedOpus = &value
@@ -836,7 +943,7 @@ func (h *ManagedHandler) executeJob(w http.ResponseWriter, r *http.Request, key 
 		return
 	}
 	h.quotaEpoch++ // An admin refresh started before this reservation is now stale.
-	if !q.UnknownBalance {
+	if !q.LocalBudgetOnly && !q.UnknownBalance {
 		q.Fixed -= hold.Fixed
 		q.Purchased -= hold.Purchased
 	}
@@ -946,7 +1053,7 @@ func (h *ManagedHandler) executeJob(w http.ResponseWriter, r *http.Request, key 
 		return keys, nil
 	})
 	if err == nil && refund {
-		if !q.UnknownBalance {
+		if !q.LocalBudgetOnly && !q.UnknownBalance {
 			q.Fixed += hold.Fixed
 			q.Purchased += hold.Purchased
 		}
@@ -996,7 +1103,7 @@ func projectedUsage(q *quotaSnapshot, opusImages int64) json.RawMessage {
 	}
 	percent, _ := json.Marshal(value)
 	usage["percent"] = percent
-	if value == 0 {
+	if value == 0 && q.Official.OpusPurchasedPercent <= 0 {
 		usage["isNegative"] = json.RawMessage("true")
 	}
 	if q.OpusPredicted {

@@ -3,6 +3,7 @@ export interface ClientKey {
   name: string
   account_id: string
   account_name?: string
+  account_provider?: 'novelai' | 'new_api' | 'plana' | 'pool'
   account_change_blocked_reason?: 'unfinished_requests' | 'pending_reservations'
   allow_fixed_anlas: boolean
   fixed_anlas_limit: number
@@ -58,6 +59,7 @@ export interface AdminQuota {
   isGracePeriod: boolean
   tier: number
   projected_opus_percent: number
+  upstream_opus_purchased_percent?: number
   snapshot_age_seconds: number
   queue_length: number
   unlimited_fixed_keys: number
@@ -67,6 +69,16 @@ export interface AdminQuota {
   account_errors: { account_id: string; name: string }[]
   known_account_count: number
   unknown_balance_account_count: number
+  plana_account_count?: number
+  plana_known_account_count?: number
+  plana_points_total?: number
+  plana_wallet_fen_total?: number
+  plana_wallet_yuan_total?: number
+  plana_allocated_anlas?: number
+  relay_allocated_anlas?: number
+  total_allocated_anlas?: number
+  unattributed_pool_fixed_anlas?: number
+  unattributed_pool_purchased_anlas?: number
 }
 
 export interface Account {
@@ -75,7 +87,7 @@ export interface Account {
   enabled: boolean
   token_configured: boolean
   key_count: number
-  provider: 'novelai' | 'new_api'
+  provider: 'novelai' | 'new_api' | 'plana'
   origin?: string
   enabled_models?: string[]
   relay_image_operations: boolean
@@ -107,9 +119,14 @@ export interface AccountQuota {
   projected_purchased_anlas: number | null
   allocated_fixed_anlas: number
   allocated_purchased_anlas: number
+  allocated_anlas?: number
+  allocated_total_limit_anlas?: number
+  unlimited_fixed_keys?: number
+  unlimited_purchased_keys?: number
   unallocated_fixed_anlas: number | null
   unallocated_purchased_anlas: number | null
   projected_opus_percent: number | null
+  upstream_opus_purchased_percent?: number
   allocated_opus_images: number
   unallocated_opus_images: number | null
   opus_predicted: boolean
@@ -119,6 +136,11 @@ export interface AccountQuota {
   isGracePeriod: boolean
   tier: number | null
   snapshot_age_seconds: number
+  plana_points?: number | null
+  plana_wallet_yuan?: number | null
+  plana_wallet_fen?: number | null
+  plana_last_price_yuan?: number | null
+  plana_balance_source?: string
 }
 
 export interface KeyPolicy {

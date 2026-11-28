@@ -139,8 +139,8 @@ func TestRelayFallbackRoutingAndAccounting(t *testing.T) {
 	upscale := map[string]any{"image": "test-image", "model": "nai-diffusion-5-full", "declared_blur_sigma": 0}
 	f.send(t, managedRequest(t, "POST", f.url+"/ai/upscale", key, upscale), http.StatusOK)
 	usage := doManaged(t, managedRequest(t, "GET", f.url+"/quota", key, nil), http.StatusOK)
-	// Relay generation costs 5; official img2img reserves 9; standalone upscale reserves 200.
-	if usage["spent_anlas"] != float64(214) || usage["pending_anlas"] != float64(0) || usage["formula_anlas"] != float64(8) || usage["successful_generations"] != float64(2) || usage["account_id"] != f.relayID {
+	// Relay generation costs 5; official img2img reserves 9; V5 standalone upscale (opaque fallback price 4) reserves 10 (upscale is excluded from formula_anlas).
+	if usage["spent_anlas"] != float64(24) || usage["pending_anlas"] != float64(0) || usage["formula_anlas"] != float64(8) || usage["successful_generations"] != float64(2) || usage["account_id"] != f.relayID {
 		t.Fatalf("wrong fallback attribution or pricing: %v", usage)
 	}
 	calls := f.snapshot()

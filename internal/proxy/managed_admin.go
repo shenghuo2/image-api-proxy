@@ -14,6 +14,7 @@ type publicKey struct {
 	Name                       string           `json:"name"`
 	AccountID                  string           `json:"account_id"`
 	AccountName                string           `json:"account_name,omitempty"`
+	AccountProvider            string           `json:"account_provider,omitempty"`
 	AccountChangeBlockedReason string           `json:"account_change_blocked_reason,omitempty"`
 	AllowFixed                 bool             `json:"allow_fixed_anlas"`
 	FixedLimit                 int64            `json:"fixed_anlas_limit"`
@@ -85,11 +86,6 @@ func opusMode(k clientKey) string {
 
 func (h *ManagedHandler) viewAdminKey(k clientKey) publicKey {
 	view := h.viewKey(k)
-	if view.AccountID == poolAccountID {
-		view.AccountName = "账号池"
-	} else if account, ok := h.accounts.find(view.AccountID); ok {
-		view.AccountName = account.Name
-	}
 	view.KeyRevealable = k.KeyCiphertext != ""
 	return view
 }
@@ -121,6 +117,13 @@ func (h *ManagedHandler) revealClientKey(w http.ResponseWriter, id string) {
 
 func (h *ManagedHandler) viewKey(k clientKey) publicKey {
 	view := viewKey(k)
+	if view.AccountID == poolAccountID {
+		view.AccountName = "账号池"
+		view.AccountProvider = poolAccountID
+	} else if account, ok := h.accounts.find(view.AccountID); ok {
+		view.AccountName = account.Name
+		view.AccountProvider = account.provider()
+	}
 	view.AccountChangeBlockedReason = h.accountChangeBlockedReason(k)
 	if opusMode(k) == "percent" {
 		var confirmed time.Time
@@ -350,9 +353,22 @@ func (h *ManagedHandler) serveAdminQuota(w http.ResponseWriter, r *http.Request,
 	accountErrors := make([]map[string]string, 0)
 	var fixedAllocated, purchasedAllocated int64
 	var unknownAccounts, knownAccounts int
+	var planaCount, planaKnownCount int
+	var planaPointsTotal float64
+	var planaWalletFenTotal, planaAllocatedAnlas, relayAllocatedAnlas int64
+	var opusPurchasedPercentTotal float64
 	for _, account := range accounts {
 		if account.Disabled {
 			continue
+		}
+		if account.provider() == providerPlana {
+			planaCount++
+		}
+		acctFixed, acctPurchased := totalRemainingForAccount(keys, account.ID)
+		if account.provider() == providerPlana {
+			planaAllocatedAnlas += acctFixed + acctPurchased
+		} else if account.provider() == providerNewAPI {
+			relayAllocatedAnlas += acctFixed + acctPurchased
 		}
 		current := quotas[account.ID]
 		if current == nil {
@@ -360,14 +376,24 @@ func (h *ManagedHandler) serveAdminQuota(w http.ResponseWriter, r *http.Request,
 			continue
 		}
 		accountQuotas = append(accountQuotas, accountQuotaView(account, current, keys))
-		if current.UnknownBalance {
-			unknownAccounts++
+		if account.provider() == providerPlana && current.Official.Plana != nil && current.Official.Plana.Known {
+			planaKnownCount++
+			if current.Official.Plana.Points != nil {
+				planaPointsTotal += *current.Official.Plana.Points
+			}
+			if current.Official.Plana.WalletFen != nil {
+				planaWalletFenTotal += *current.Official.Plana.WalletFen
+			}
+		}
+		if current.LocalBudgetOnly || current.UnknownBalance {
+			if current.UnknownBalance {
+				unknownAccounts++
+			}
 			continue
 		}
 		knownAccounts++
-		fixed, purchased := totalRemainingForAccount(keys, account.ID)
-		fixedAllocated += fixed
-		purchasedAllocated += purchased
+		fixedAllocated += acctFixed
+		purchasedAllocated += acctPurchased
 		q.Fixed += current.Fixed
 		q.Purchased += current.Purchased
 		q.Official.Fixed += current.Official.Fixed
@@ -375,6 +401,7 @@ func (h *ManagedHandler) serveAdminQuota(w http.ResponseWriter, r *http.Request,
 		q.Official.Active = q.Official.Active || current.Official.Active
 		q.Official.Grace = q.Official.Grace || current.Official.Grace
 		q.Official.Tier = max(q.Official.Tier, current.Official.Tier)
+		opusPurchasedPercentTotal += current.Official.OpusPurchasedPercent
 		if current.Official.OpusKnown {
 			q.Official.OpusKnown = true
 			q.Official.OpusPercent += current.projectedOpusPercent()
@@ -395,7 +422,7 @@ func (h *ManagedHandler) serveAdminQuota(w http.ResponseWriter, r *http.Request,
 	}
 	poolFixed, poolPurchased := totalRemainingForPool(keys)
 	var unattributedPoolFixed, unattributedPoolPurchased int64
-	if unknownAccounts == 0 {
+	if unknownAccounts == 0 && planaCount == 0 {
 		fixedAllocated += poolFixed
 		purchasedAllocated += poolPurchased
 	} else {
@@ -407,11 +434,11 @@ func (h *ManagedHandler) serveAdminQuota(w http.ResponseWriter, r *http.Request,
 		if key.Revoked {
 			continue
 		}
-		if accountID := keyAccountID(key); unknownAccounts > 0 {
+		if accountID := keyAccountID(key); unknownAccounts > 0 || planaCount > 0 {
 			if accountID == poolAccountID {
 				continue
 			}
-			if account, ok := h.accounts.find(accountID); ok && account.provider() == providerNewAPI {
+			if account, ok := h.accounts.find(accountID); ok && account.isRelay() {
 				continue
 			}
 		}
@@ -425,8 +452,15 @@ func (h *ManagedHandler) serveAdminQuota(w http.ResponseWriter, r *http.Request,
 			unlimitedOpus++
 		}
 	}
+	totalAllocatedAnlas := fixedAllocated + purchasedAllocated + planaAllocatedAnlas + relayAllocatedAnlas + unattributedPoolFixed + unattributedPoolPurchased
 	jsonReply(w, http.StatusOK, map[string]any{
 		"known_account_count": knownAccounts, "unknown_balance_account_count": unknownAccounts,
+		"plana_account_count": planaCount, "plana_known_account_count": planaKnownCount,
+		"plana_points_total": planaPointsTotal, "plana_wallet_fen_total": planaWalletFenTotal,
+		"plana_wallet_yuan_total":           float64(planaWalletFenTotal) / 100.0,
+		"plana_allocated_anlas":             planaAllocatedAnlas,
+		"relay_allocated_anlas":             relayAllocatedAnlas,
+		"total_allocated_anlas":             totalAllocatedAnlas,
 		"unattributed_pool_fixed_anlas":     unattributedPoolFixed,
 		"unattributed_pool_purchased_anlas": unattributedPoolPurchased,
 		"upstream_fixed_anlas":              q.Official.Fixed, "upstream_purchased_anlas": q.Official.Purchased,
@@ -441,8 +475,9 @@ func (h *ManagedHandler) serveAdminQuota(w http.ResponseWriter, r *http.Request,
 		"unallocated_anlas":           max(0, q.Fixed-fixedAllocated) + max(0, q.Purchased-purchasedAllocated),
 		"active":                      q.Official.Active, "isGracePeriod": q.Official.Grace, "tier": q.Official.Tier,
 		"usage": projectedUsage(q, -1), "projected_opus_percent": q.projectedOpusPercent(),
-		"snapshot_age_seconds": int64(time.Since(q.Refreshed).Seconds()),
-		"queue_length":         h.queueLength(),
+		"upstream_opus_purchased_percent": opusPurchasedPercentTotal,
+		"snapshot_age_seconds":          int64(time.Since(q.Refreshed).Seconds()),
+		"queue_length":                  h.queueLength(),
 	})
 }
 

@@ -12,6 +12,7 @@ const defaultAccountID = "default"
 const poolAccountID = "pool"
 const providerNovelAI = "novelai"
 const providerNewAPI = "new_api"
+const providerPlana = "plana"
 
 type upstreamAccount struct {
 	ID                   string   `json:"id"`
@@ -27,10 +28,19 @@ type upstreamAccount struct {
 }
 
 func (a upstreamAccount) provider() string {
-	if a.Provider == providerNewAPI {
+	switch a.Provider {
+	case providerNewAPI:
 		return providerNewAPI
+	case providerPlana:
+		return providerPlana
+	default:
+		return providerNovelAI
 	}
-	return providerNovelAI
+}
+
+func (a upstreamAccount) isRelay() bool {
+	p := a.provider()
+	return p == providerNewAPI || p == providerPlana
 }
 
 var newAPIModels = []string{
@@ -59,14 +69,7 @@ func validNewAPIModels(models []string) bool {
 	return true
 }
 
-func (a upstreamAccount) supports(path, model string) bool {
-	if a.provider() != providerNewAPI {
-		return true
-	}
-	if path != "/ai/generate-image" && path != "/ai/generate-image-stream" &&
-		path != "/image/ai/generate-image" && path != "/image/ai/generate-image-stream" {
-		return false
-	}
+func normalizeRelayModel(model string) string {
 	base := model
 	if len(base) > len("-inpainting") && base[len(base)-len("-inpainting"):] == "-inpainting" {
 		base = base[:len(base)-len("-inpainting")]
@@ -75,12 +78,44 @@ func (a upstreamAccount) supports(path, model string) bool {
 	if base == "nai-diffusion-5-full-medium" {
 		base = "nai-diffusion-5-full"
 	}
+	return base
+}
+
+func (a upstreamAccount) supportsModel(model string) bool {
+	base := normalizeRelayModel(model)
 	for _, enabled := range a.EnabledModels {
 		if base == enabled {
 			return true
 		}
 	}
 	return false
+}
+
+func (a upstreamAccount) supports(path, model string) bool {
+	switch a.provider() {
+	case providerNovelAI:
+		return true
+	case providerNewAPI:
+		if path != "/ai/generate-image" && path != "/ai/generate-image-stream" &&
+			path != "/image/ai/generate-image" && path != "/image/ai/generate-image-stream" {
+			return false
+		}
+		return a.supportsModel(model)
+	case providerPlana:
+		switch path {
+		case "/ai/generate-image", "/ai/generate-image-stream",
+			"/image/ai/generate-image", "/image/ai/generate-image-stream":
+			return a.supportsModel(model)
+		case "/ai/upscale", "/image/ai/upscale":
+			return model == "" || a.supportsModel(model)
+		case "/ai/encode-vibe", "/image/ai/encode-vibe":
+			return true
+		default:
+			return false
+		}
+	default:
+		return false
+	}
 }
 
 type accountStore struct {
@@ -190,11 +225,44 @@ func keyAccountID(k clientKey) string {
 func keyOpusAccountID(k clientKey, accounts []upstreamAccount) string {
 	id := keyAccountID(k)
 	for _, account := range accounts {
-		if account.ID == id && account.provider() == providerNewAPI && account.FallbackAccountID != "" {
+		if account.ID == id && account.isRelay() && account.FallbackAccountID != "" {
 			return account.FallbackAccountID
 		}
 	}
 	return id
+}
+
+type allocationStats struct {
+	RemainingFixed     int64
+	RemainingPurchased int64
+	LimitTotal         int64
+	UnlimitedFixed     int
+	UnlimitedPurchased int
+}
+
+func accountAllocationStats(keys []clientKey, accountID string) allocationStats {
+	var stats allocationStats
+	for _, key := range keys {
+		if key.Revoked || keyAccountID(key) != accountID {
+			continue
+		}
+		if key.AllowFixed {
+			if key.FixedLimit == -1 {
+				stats.UnlimitedFixed++
+			} else if key.FixedLimit >= 0 {
+				stats.LimitTotal += key.FixedLimit
+			}
+		}
+		if key.AllowPurchased {
+			if key.PurchasedLimit == -1 {
+				stats.UnlimitedPurchased++
+			} else if key.PurchasedLimit >= 0 {
+				stats.LimitTotal += key.PurchasedLimit
+			}
+		}
+	}
+	stats.RemainingFixed, stats.RemainingPurchased = totalRemainingForAccount(keys, accountID)
+	return stats
 }
 
 func totalRemainingForAccount(keys []clientKey, accountID string) (fixed, purchased int64) {
