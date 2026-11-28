@@ -1,0 +1,190 @@
+{
+  "schema_version": 1,
+  "commit_msg": {
+    "allowed_types": [
+      "feat",
+      "fix",
+      "docs",
+      "style",
+      "refactor",
+      "perf",
+      "test",
+      "build",
+      "ci",
+      "chore"
+    ],
+    "allowed_scopes": [],
+    "max_subject_length": 100,
+    "require_chinese_subject": true,
+    "require_chinese_body": false,
+    "exempt_prefixes": [
+      "Merge ",
+      "Revert "
+    ],
+    "forbid_co_authored_by": true,
+    "forbidden_trailers": [
+      "^\\s*co-authored-by\\s*:",
+      "^\\s*generated-by\\s*:",
+      "^\\s*ai-assisted-by\\s*:"
+    ]
+  },
+  "staging": {
+    "forbidden_basenames": [
+      ".DS_Store",
+      "Thumbs.db",
+      "id_rsa",
+      "id_ed25519",
+      "owner-token"
+    ],
+    "forbidden_suffixes": [
+      ".db",
+      ".db-wal",
+      ".db-shm",
+      ".sqlite",
+      ".sqlite3",
+      ".sqlite-wal",
+      ".sqlite-shm",
+      ".sqlite3-wal",
+      ".sqlite3-shm",
+      ".log",
+      ".pem",
+      ".key",
+      ".p12",
+      ".pfx",
+      ".keystore",
+      ".jks",
+      ".apk",
+      ".aab"
+    ],
+    "forbidden_prefixes": [
+      "node_modules/",
+      ".venv/",
+      "__pycache__/",
+      ".pytest_cache/"
+    ],
+    "forbidden_filename_regexes": [
+      "(?i).*_summary\\.md$"
+    ],
+    "allow_env_basenames": [
+      ".env.example",
+      ".env.sample",
+      ".env.template",
+      ".env.schema"
+    ],
+    "extra_forbidden_basenames": [
+      "novelai-api-proxy"
+    ],
+    "extra_forbidden_suffixes": [
+      ".tsbuildinfo"
+    ],
+    "extra_forbidden_prefixes": [
+      "data/",
+      "frontend/dist/",
+      "frontend/node_modules/"
+    ],
+    "extra_forbidden_filename_regexes": [],
+    "allow_paths": []
+  },
+  "large_files": {
+    "enabled": true,
+    "max_file_bytes": 5242880,
+    "allow_paths": []
+  },
+  "conflict_markers": {
+    "enabled": true,
+    "ignore_paths": []
+  },
+  "secrets": {
+    "enabled": true,
+    "ignore_paths": [],
+    "allow_regexes": [],
+    "extra_patterns": []
+  },
+  "english_comments": {
+    "enabled": true,
+    "extensions": [
+      ".py",
+      ".sh",
+      ".bash",
+      ".go",
+      ".js",
+      ".jsx",
+      ".ts",
+      ".tsx",
+      ".mjs",
+      ".cjs",
+      ".java",
+      ".kt",
+      ".kts",
+      ".c",
+      ".h",
+      ".cc",
+      ".cpp",
+      ".hpp",
+      ".m",
+      ".mm",
+      ".rs",
+      ".swift",
+      ".cs",
+      ".dart"
+    ],
+    "ignore_paths": []
+  },
+  "toolchain": {
+    "python": {
+      "ast_check": true,
+      "ruff": "auto",
+      "missing_tool": "warn"
+    },
+    "go": {
+      "gofmt": "auto",
+      "missing_tool": "warn"
+    },
+    "shell": {
+      "syntax_check": true,
+      "missing_tool": "warn"
+    },
+    "json": {
+      "syntax_check": true,
+      "ignore_paths": [
+        "tsconfig*.json",
+        "**/tsconfig*.json",
+        ".vscode/*.json",
+        "**/.vscode/*.json",
+        ".devcontainer/*.json"
+      ]
+    }
+  },
+  "custom_commands": [
+    {
+      "name": "go vet",
+      "match_globs": [
+        "*.go",
+        "**/*.go"
+      ],
+      "command": [
+        "go",
+        "vet",
+        "./..."
+      ]
+    },
+    {
+      "name": "frontend typecheck",
+      "match_globs": [
+        "frontend/src/**/*.ts",
+        "frontend/src/**/*.tsx",
+        "frontend/tsconfig.json"
+      ],
+      "command": [
+        "npm",
+        "--prefix",
+        "frontend",
+        "exec",
+        "--no",
+        "--",
+        "tsc",
+        "--noEmit"
+      ]
+    }
+  ]
+}

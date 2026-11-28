@@ -1,0 +1,950 @@
+#!/usr/bin/env python3
+# git-conventions-managed: version=1.0.0
+"""Enforce staging hygiene, secret prevention, English comments, and staged checks."""
+
+from __future__ import annotations
+
+import ast
+import copy
+import io
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import tokenize
+from pathlib import Path
+from typing import Any
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "schema_version": 1,
+    "staging": {
+        "forbidden_basenames": [
+            ".DS_Store",
+            "Thumbs.db",
+            "id_rsa",
+            "id_ed25519",
+            "owner-token",
+        ],
+        "forbidden_suffixes": [
+            ".db",
+            ".db-wal",
+            ".db-shm",
+            ".sqlite",
+            ".sqlite3",
+            ".sqlite-wal",
+            ".sqlite-shm",
+            ".sqlite3-wal",
+            ".sqlite3-shm",
+            ".log",
+            ".pem",
+            ".key",
+            ".p12",
+            ".pfx",
+            ".keystore",
+            ".jks",
+            ".apk",
+            ".aab",
+        ],
+        "forbidden_prefixes": [
+            "node_modules/",
+            ".venv/",
+            "__pycache__/",
+            ".pytest_cache/",
+        ],
+        "forbidden_filename_regexes": [
+            r"(?i).*_summary\.md$",
+        ],
+        "allow_env_basenames": [
+            ".env.example",
+            ".env.sample",
+            ".env.template",
+            ".env.schema",
+        ],
+        "extra_forbidden_basenames": [],
+        "extra_forbidden_suffixes": [],
+        "extra_forbidden_prefixes": [],
+        "extra_forbidden_filename_regexes": [],
+        "allow_paths": [],
+    },
+    "large_files": {
+        "enabled": True,
+        "max_file_bytes": 5 * 1024 * 1024,
+        "allow_paths": [],
+    },
+    "conflict_markers": {
+        "enabled": True,
+        "ignore_paths": [],
+    },
+    "secrets": {
+        "enabled": True,
+        "ignore_paths": [],
+        "allow_regexes": [],
+        "extra_patterns": [],
+    },
+    "english_comments": {
+        "enabled": True,
+        "extensions": [
+            ".py",
+            ".sh",
+            ".bash",
+            ".go",
+            ".js",
+            ".jsx",
+            ".ts",
+            ".tsx",
+            ".mjs",
+            ".cjs",
+            ".java",
+            ".kt",
+            ".kts",
+            ".c",
+            ".h",
+            ".cc",
+            ".cpp",
+            ".hpp",
+            ".m",
+            ".mm",
+            ".rs",
+            ".swift",
+            ".cs",
+            ".dart",
+        ],
+        "ignore_paths": [],
+    },
+    "toolchain": {
+        "python": {
+            "ast_check": True,
+            "ruff": "auto",
+            "missing_tool": "warn",
+        },
+        "go": {
+            "gofmt": "auto",
+            "missing_tool": "warn",
+        },
+        "shell": {
+            "syntax_check": True,
+            "missing_tool": "warn",
+        },
+        "json": {
+            "syntax_check": True,
+            "ignore_paths": [
+                "tsconfig*.json",
+                "**/tsconfig*.json",
+                ".vscode/*.json",
+                "**/.vscode/*.json",
+                ".devcontainer/*.json",
+            ],
+        },
+    },
+    "custom_commands": [],
+}
+
+CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+CONFLICT_CODE_RE = re.compile(r"^(<{7}|={7}|>{7})(\s|$)")
+CONFLICT_MD_RE = re.compile(r"^(<{7}|>{7})(\s|$)")
+HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+
+ALLOW_SECRET_MARKERS = ("githooks:allow-secret", "pragma: allowlist secret")
+
+BUILTIN_SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("private key header", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+    ("AWS access key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
+    (
+        "GitHub token",
+        re.compile(r"\b(?:gh[pousr]_[0-9A-Za-z]{36,}|github_pat_[0-9A-Za-z_]{22,})\b"),
+    ),
+    ("Google API key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
+    ("Slack token", re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b")),
+    (
+        "API live secret key",
+        re.compile(
+            r"\b(?:sk-proj-[0-9A-Za-z_-]{20,}|sk-ant-api[0-9A-Za-z_-]{20,}|[sr]k_live_[0-9A-Za-z]{16,})\b"
+        ),
+    ),
+]
+
+GENERIC_SECRET_ASSIGN_RE = re.compile(
+    r"""(?i)\b(?:api_key|secret_key|access_token|private_key|password|passwd)\b\s*[:=]\s*(['"])([^\1\r\n]{12,})\1"""
+)
+PLACEHOLDER_VALUE_RE = re.compile(
+    r"(?i)(example|sample|placeholder|changeme|dummy|test|your_|xxx|<[^>]+>|\$\{[^}]+\}|\$[A-Z_][A-Z0-9_]*)"
+)
+
+RUST_CHAR_LITERAL_RE = re.compile(
+    r"^'(?:[^'\\\n]|\\(?:[nrt0'\"\\]|x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]{1,6}\}))'"
+)
+
+C_LIKE_COMMENT_EXTENSIONS = {
+    ".go",
+    ".js",
+    ".jsx",
+    ".ts",
+    ".tsx",
+    ".mjs",
+    ".cjs",
+    ".java",
+    ".kt",
+    ".kts",
+    ".c",
+    ".h",
+    ".cc",
+    ".cpp",
+    ".hpp",
+    ".m",
+    ".mm",
+    ".rs",
+    ".swift",
+    ".cs",
+    ".dart",
+}
+
+
+def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    """Recursively merge override dictionaries into a copy of base."""
+    merged = copy.deepcopy(base)
+    for key, val in override.items():
+        if isinstance(val, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _deep_merge(merged[key], val)
+        else:
+            merged[key] = copy.deepcopy(val)
+    return merged
+
+
+def _resolve_repo_root() -> Path:
+    """Resolve the repository root via git, falling back to cwd."""
+    try:
+        out = subprocess.check_output(
+            ["git", "rev-parse", "--show-toplevel"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+        if out:
+            return Path(out)
+    except (subprocess.CalledProcessError, OSError):
+        pass
+    return Path.cwd()
+
+
+def _load_config(repo_root: Path) -> dict[str, Any]:
+    """Load pre-commit configuration merged with built-in defaults."""
+    candidates = [
+        repo_root / ".githooks" / "config.json",
+        Path(__file__).resolve().parent / "config.json",
+    ]
+    for path in candidates:
+        if path.is_file():
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                sys.stderr.write(f"pre-commit: invalid config {path}: {exc}\n")
+                sys.exit(1)
+            if isinstance(raw, dict):
+                return _deep_merge(DEFAULT_CONFIG, raw)
+            break
+    return copy.deepcopy(DEFAULT_CONFIG)
+
+
+def _glob_to_regex(pattern: str) -> re.Pattern[str]:
+    """Convert a POSIX path glob pattern with ** support into a compiled regex."""
+    pat = pattern.replace("\\", "/").lstrip("/")
+    regex_parts = ["^"]
+    i = 0
+    n = len(pat)
+    while i < n:
+        if pat.startswith("**/", i):
+            regex_parts.append("(?:.*/)?")
+            i += 3
+        elif pat.startswith("**", i):
+            regex_parts.append(".*")
+            i += 2
+        elif pat[i] == "*":
+            regex_parts.append("[^/]*")
+            i += 1
+        elif pat[i] == "?":
+            regex_parts.append("[^/]")
+            i += 1
+        else:
+            regex_parts.append(re.escape(pat[i]))
+            i += 1
+    regex_parts.append("$")
+    return re.compile("".join(regex_parts))
+
+
+def _matches_any_glob(rel: str, patterns: list[str]) -> bool:
+    """Return True when rel matches any glob pattern in patterns."""
+    norm = rel.replace("\\", "/").lstrip("/")
+    return any(_glob_to_regex(str(p)).match(norm) for p in patterns if p)
+
+
+def _git_bytes(repo_root: Path, *args: str) -> bytes:
+    """Run a git command inside repo_root and return raw stdout bytes."""
+    return subprocess.check_output(["git", *args], cwd=repo_root)
+
+
+def _get_staged_entries(repo_root: Path) -> list[tuple[str, str]]:
+    """Return (rel_path, new_mode) for staged Added/Copied/Modified/Renamed files."""
+    raw = _git_bytes(
+        repo_root, "diff", "--cached", "--raw", "-z", "--diff-filter=ACMR"
+    )
+    tokens = raw.split(b"\x00")
+    entries: list[tuple[str, str]] = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if not tok:
+            i += 1
+            continue
+        header = tok.decode("utf-8", errors="surrogateescape")
+        if not header.startswith(":"):
+            i += 1
+            continue
+        parts = header[1:].split()
+        if len(parts) < 5:
+            i += 1
+            continue
+        new_mode = parts[1]
+        status = parts[4]
+        if status.startswith(("R", "C")):
+            if i + 2 < len(tokens):
+                new_path = tokens[i + 2].decode("utf-8", errors="surrogateescape")
+                entries.append((new_path, new_mode))
+            i += 3
+        else:
+            if i + 1 < len(tokens):
+                path = tokens[i + 1].decode("utf-8", errors="surrogateescape")
+                entries.append((path, new_mode))
+            i += 2
+    return entries
+
+
+def _get_binary_paths(repo_root: Path) -> set[str]:
+    """Identify staged binary file paths from git diff --cached --numstat -z."""
+    raw = _git_bytes(repo_root, "diff", "--cached", "--numstat", "-z")
+    binary: set[str] = set()
+    tokens = raw.split(b"\x00")
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if not tok:
+            i += 1
+            continue
+        parts = tok.split(b"\t", 2)
+        if len(parts) == 3:
+            added, deleted, rest = parts
+            if rest == b"":
+                if i + 2 < len(tokens):
+                    path = tokens[i + 2].decode("utf-8", errors="surrogateescape")
+                    if added == b"-" and deleted == b"-":
+                        binary.add(path)
+                    i += 3
+                    continue
+            else:
+                path = rest.decode("utf-8", errors="surrogateescape")
+                if added == b"-" and deleted == b"-":
+                    binary.add(path)
+        i += 1
+    return binary
+
+
+def _get_staged_size(repo_root: Path, rel: str) -> int:
+    """Return byte size of the staged blob without reading its contents."""
+    out = _git_bytes(repo_root, "cat-file", "-s", f":{rel}")
+    return int(out.decode("ascii").strip())
+
+
+def _get_staged_blob(repo_root: Path, rel: str) -> bytes:
+    """Read staged blob bytes for rel."""
+    return _git_bytes(repo_root, "show", f":{rel}")
+
+
+def _get_added_lines(repo_root: Path, rel: str) -> dict[int, str]:
+    """Return mapping of 1-based added/modified line numbers to line text."""
+    diff = _git_bytes(
+        repo_root, "diff", "--cached", "--unified=0", "--no-color", "--", rel
+    ).decode("utf-8", errors="replace")
+    added: dict[int, str] = {}
+    cur_line = 0
+    in_hunk = False
+    for raw in diff.splitlines():
+        if raw.startswith("@@ "):
+            match = HUNK_RE.match(raw)
+            if match:
+                cur_line = int(match.group(1))
+                in_hunk = True
+            else:
+                in_hunk = False
+            continue
+        if not in_hunk:
+            continue
+        if raw.startswith("+") and not raw.startswith("+++ "):
+            added[cur_line] = raw[1:]
+            cur_line += 1
+        elif raw.startswith("\\"):
+            continue
+    return added
+
+
+def _check_forbidden_path(rel: str, staging_cfg: dict[str, Any]) -> str | None:
+    """Return violation reason if rel is forbidden by staging rules, else None."""
+    if _matches_any_glob(rel, staging_cfg.get("allow_paths", [])):
+        return None
+
+    base = os.path.basename(rel)
+    allow_env = set(staging_cfg.get("allow_env_basenames", []))
+    if (base == ".env" or base.startswith(".env.")) and base not in allow_env:
+        return f"forbidden environment secret file ({base})"
+
+    basenames = set(staging_cfg.get("forbidden_basenames", [])) | set(
+        staging_cfg.get("extra_forbidden_basenames", [])
+    )
+    if base in basenames:
+        return f"forbidden runtime/credential file ({base})"
+
+    regexes = list(staging_cfg.get("forbidden_filename_regexes", [])) + list(
+        staging_cfg.get("extra_forbidden_filename_regexes", [])
+    )
+    for raw_re in regexes:
+        if re.match(str(raw_re), base):
+            return f"forbidden filename matching {raw_re!r}"
+
+    prefixes = list(staging_cfg.get("forbidden_prefixes", [])) + list(
+        staging_cfg.get("extra_forbidden_prefixes", [])
+    )
+    norm = rel.replace("\\", "/").lstrip("/")
+    for prefix in prefixes:
+        clean_prefix = str(prefix).replace("\\", "/").lstrip("/")
+        if clean_prefix and (norm.startswith(clean_prefix) or f"/{clean_prefix}" in f"/{norm}"):
+            return f"forbidden directory/prefix ({clean_prefix})"
+
+    suffixes = list(staging_cfg.get("forbidden_suffixes", [])) + list(
+        staging_cfg.get("extra_forbidden_suffixes", [])
+    )
+    for suffix in suffixes:
+        if base.endswith(str(suffix)):
+            return f"forbidden file extension ({suffix})"
+
+    return None
+
+
+def _redact_secret(token: str) -> str:
+    """Mask secret value so raw credentials are never printed to stderr."""
+    if len(token) <= 4:
+        return "***"
+    return f"{token[:4]}***"
+
+
+def _scan_secrets_in_line(
+    line: str,
+    allow_regexes: list[re.Pattern[str]],
+    extra_patterns: list[tuple[str, re.Pattern[str]]],
+) -> list[str]:
+    """Scan a single added line for high-signal secrets and return redacted alerts."""
+    if any(marker in line for marker in ALLOW_SECRET_MARKERS):
+        return []
+    if any(pat.search(line) for pat in allow_regexes):
+        return []
+
+    findings: list[str] = []
+    for label, pat in [*BUILTIN_SECRET_PATTERNS, *extra_patterns]:
+        match = pat.search(line)
+        if match:
+            findings.append(f"{label} ({_redact_secret(match.group(0))})")
+
+    assign_match = GENERIC_SECRET_ASSIGN_RE.search(line)
+    if assign_match:
+        secret_val = assign_match.group(2)
+        if not PLACEHOLDER_VALUE_RE.search(secret_val):
+            findings.append(f"hardcoded secret assignment ({_redact_secret(secret_val)})")
+    return findings
+
+
+def _scan_python_comments(text: str) -> list[tuple[int, str]]:
+    """Extract (line_number, comment_text) pairs from Python source."""
+    results: list[tuple[int, str]] = []
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(text).readline):
+            if tok.type == tokenize.COMMENT:
+                results.append((tok.start[0], tok.string[1:]))
+    except tokenize.TokenError:
+        pass
+    return results
+
+
+def _scan_shell_comments(text: str) -> list[tuple[int, str]]:
+    """Extract (line_number, comment_text) pairs from POSIX/Bash shell scripts."""
+    results: list[tuple[int, str]] = []
+    in_heredoc_delim: str | None = None
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if in_heredoc_delim is not None:
+            if line.strip() == in_heredoc_delim:
+                in_heredoc_delim = None
+            continue
+        stripped = line.lstrip()
+        if stripped.startswith("#!"):
+            continue
+        if stripped.startswith("#"):
+            results.append((lineno, stripped[1:]))
+            continue
+
+        # Scan outside quotes to detect inline comments and heredoc delimiters.
+        i = 0
+        n = len(line)
+        quote: str | None = None
+        comment_start: int | None = None
+        while i < n:
+            ch = line[i]
+            if quote:
+                if ch == "\\" and quote == '"':
+                    i += 2
+                    continue
+                if ch == quote:
+                    quote = None
+                i += 1
+                continue
+            if ch in ('"', "'"):
+                quote = ch
+                i += 1
+                continue
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "#" and (i == 0 or line[i - 1] in (" ", "\t")):
+                comment_start = i
+                results.append((lineno, line[i + 1 :]))
+                break
+            i += 1
+        code_part = line[:comment_start] if comment_start is not None else line
+        m = re.search(r"<<-?\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?", code_part)
+        if m:
+            in_heredoc_delim = m.group(1)
+    return results
+
+
+def _scan_c_like_comments(text: str, ext: str) -> list[tuple[int, str]]:
+    """Extract // and /* */ comments while respecting language string literals."""
+    results: list[tuple[int, str]] = []
+    i = 0
+    n = len(text)
+    line = 1
+    state: str | None = None
+    cmt_start_line = 1
+    cmt_buf: list[str] = []
+
+    supports_triple_quotes = ext in {".kt", ".kts", ".java", ".swift"}
+    supports_backticks = ext in {".go", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"}
+
+    while i < n:
+        ch = text[i]
+        if state is None:
+            if supports_triple_quotes and text.startswith('"""', i):
+                state = '"""'
+                i += 3
+                continue
+            if ext == ".rs" and ch == "'":
+                # Only treat valid Rust char literals as quoted; leave lifetimes ('a) unquoted.
+                m = RUST_CHAR_LITERAL_RE.match(text[i:])
+                if m:
+                    i += len(m.group(0))
+                    continue
+                i += 1
+                continue
+            if ch in ('"', "'") or (supports_backticks and ch == "`"):
+                state = ch
+                i += 1
+                continue
+            if ch == "/" and i + 1 < n:
+                if text[i + 1] == "/":
+                    state = "//"
+                    cmt_start_line = line
+                    cmt_buf = []
+                    i += 2
+                    continue
+                if text[i + 1] == "*":
+                    state = "/*"
+                    cmt_start_line = line
+                    cmt_buf = []
+                    i += 2
+                    continue
+        elif state == "//":
+            if ch == "\n":
+                results.append((cmt_start_line, "".join(cmt_buf)))
+                state = None
+                line += 1
+                i += 1
+                continue
+            cmt_buf.append(ch)
+        elif state == "/*":
+            if ch == "*" and i + 1 < n and text[i + 1] == "/":
+                results.append((cmt_start_line, "".join(cmt_buf)))
+                state = None
+                i += 2
+                continue
+            if ch == "\n":
+                results.append((cmt_start_line, "".join(cmt_buf)))
+                cmt_buf = []
+                line += 1
+                cmt_start_line = line
+                i += 1
+                continue
+            cmt_buf.append(ch)
+        elif state == '"""':
+            if text.startswith('"""', i):
+                state = None
+                i += 3
+                continue
+            if ch == "\n":
+                line += 1
+        elif state in ('"', "'", "`"):
+            if ch == "\\" and not (ext == ".go" and state == "`"):
+                if i + 1 < n and text[i + 1] == "\n":
+                    line += 1
+                i += 2
+                continue
+            if ch == state:
+                state = None
+            elif ch == "\n":
+                line += 1
+
+        if ch == "\n" and state is None:
+            line += 1
+        i += 1
+
+    if state in ("//", "/*") and cmt_buf:
+        results.append((cmt_start_line, "".join(cmt_buf)))
+    return results
+
+
+def _detect_script_kind(rel: str, text: str) -> str | None:
+    """Detect script language ('python' or 'shell') from extension or shebang."""
+    ext = os.path.splitext(rel)[1].lower()
+    if ext == ".py":
+        return "python"
+    if ext in {".sh", ".bash"}:
+        return "shell"
+
+    first_line = text.splitlines()[0] if text else ""
+    if first_line.startswith("#!"):
+        lowered = first_line.lower()
+        if "python" in lowered:
+            return "python"
+        if any(sh in lowered for sh in ("/sh", "bash", "zsh")):
+            return "shell"
+    return None
+
+
+def _handle_missing_tool(policy: str, message: str, errors: list[str]) -> None:
+    """Apply missing_tool policy ('warn', 'error', or 'ignore')."""
+    if policy == "error":
+        errors.append(message)
+    elif policy == "warn":
+        sys.stderr.write(f"pre-commit warning: {message}\n")
+
+
+def _resolve_ruff_bin(repo_root: Path) -> str | None:
+    """Locate a ruff executable without running uv sync."""
+    env_ruff = os.environ.get("RUFF_BIN", "").strip()
+    if env_ruff and Path(env_ruff).is_file():
+        return env_ruff
+    venv_ruff = repo_root / ".venv" / "bin" / "ruff"
+    if venv_ruff.is_file():
+        return str(venv_ruff)
+    return shutil.which("ruff")
+
+
+def _has_ruff_project_config(repo_root: Path) -> bool:
+    """Return True when the repository explicitly configures ruff."""
+    if (repo_root / ".venv" / "bin" / "ruff").is_file():
+        return True
+    if (repo_root / "ruff.toml").is_file() or (repo_root / ".ruff.toml").is_file():
+        return True
+    pyproject = repo_root / "pyproject.toml"
+    if pyproject.is_file():
+        try:
+            content = pyproject.read_text(encoding="utf-8", errors="replace")
+            return "[tool.ruff" in content
+        except OSError:
+            return False
+    return False
+
+
+def _run_staged_ruff(
+    repo_root: Path,
+    py_blobs: dict[str, bytes],
+    mode: str,
+    missing_policy: str,
+    errors: list[str],
+) -> None:
+    """Run ruff check and format --check on staged Python blobs."""
+    if mode == "off" or not py_blobs:
+        return
+    if mode == "auto" and not _has_ruff_project_config(repo_root):
+        return
+
+    ruff_bin = _resolve_ruff_bin(repo_root)
+    if ruff_bin is None:
+        _handle_missing_tool(
+            missing_policy,
+            "ruff not found (set RUFF_BIN or install ruff to enable staged Python linting).",
+            errors,
+        )
+        return
+
+    with tempfile.TemporaryDirectory(prefix="githooks-ruff-") as tmp:
+        tmp_root = Path(tmp)
+        for cfg_name in ("pyproject.toml", "ruff.toml", ".ruff.toml"):
+            cfg_src = repo_root / cfg_name
+            if cfg_src.is_file():
+                (tmp_root / cfg_name).write_bytes(cfg_src.read_bytes())
+
+        targets: list[str] = []
+        for rel, blob in py_blobs.items():
+            dest = tmp_root / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(blob)
+            targets.append(rel)
+
+        for subcmd, extra in (("check", targets), ("format", ["--check", *targets])):
+            proc = subprocess.run(
+                [ruff_bin, subcmd, *extra],
+                cwd=tmp_root,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            if proc.returncode != 0:
+                errors.append(f"ruff {subcmd} failed on staged Python files:\n{proc.stdout.strip()}")
+
+
+def _run_custom_commands(
+    repo_root: Path,
+    staged_paths: list[str],
+    commands: list[dict[str, Any]],
+    errors: list[str],
+) -> None:
+    """Execute configured custom_commands matching at least one staged path."""
+    for entry in commands:
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("name", "custom command"))
+        globs = [str(g) for g in entry.get("match_globs", [])]
+        if globs and not any(_matches_any_glob(p, globs) for p in staged_paths):
+            continue
+        cmd = entry.get("command")
+        if not cmd:
+            continue
+        if isinstance(cmd, str):
+            argv = shlex.split(cmd)
+        elif isinstance(cmd, list):
+            argv = [str(part) for part in cmd]
+        else:
+            errors.append(f"invalid custom_commands entry ({name}): command must be string or list")
+            continue
+
+        proc = subprocess.run(argv, cwd=repo_root)
+        if proc.returncode != 0:
+            errors.append(f"custom command failed ({name}) with exit code {proc.returncode}")
+
+
+def main() -> int:
+    """Execute all configured pre-commit guardrails on staged changes."""
+    repo_root = _resolve_repo_root()
+    entries = _get_staged_entries(repo_root)
+    if not entries:
+        return 0
+
+    cfg = _load_config(repo_root)
+    staging_cfg = cfg["staging"]
+    large_cfg = cfg["large_files"]
+    conflict_cfg = cfg["conflict_markers"]
+    secrets_cfg = cfg["secrets"]
+    comments_cfg = cfg["english_comments"]
+    toolchain_cfg = cfg["toolchain"]
+
+    binary_paths = _get_binary_paths(repo_root)
+    allow_secret_res = [re.compile(str(p)) for p in secrets_cfg.get("allow_regexes", [])]
+    extra_secret_res: list[tuple[str, re.Pattern[str]]] = []
+    for item in secrets_cfg.get("extra_patterns", []):
+        if isinstance(item, dict) and item.get("pattern"):
+            extra_secret_res.append(
+                (str(item.get("name", "custom secret")), re.compile(str(item["pattern"])))
+            )
+
+    comment_exts = {str(ext).lower() for ext in comments_cfg.get("extensions", [])}
+    max_file_bytes = int(large_cfg.get("max_file_bytes", 5 * 1024 * 1024))
+
+    errors: list[str] = []
+    staged_paths: list[str] = []
+    py_blobs: dict[str, bytes] = {}
+    go_blobs: dict[str, bytes] = {}
+    shell_blobs: dict[str, tuple[bytes, str]] = {}
+
+    for rel, mode in entries:
+        staged_paths.append(rel)
+
+        # 1. Forbidden staged paths and filenames.
+        reason = _check_forbidden_path(rel, staging_cfg)
+        if reason:
+            errors.append(f"forbidden staged path: {rel} ({reason})")
+            continue
+
+        # Skip gitlinks (submodules) and symlinks for blob-level checks.
+        if mode in {"160000", "120000"}:
+            continue
+
+        # 2. Large file check before reading full blob into memory.
+        if large_cfg.get("enabled", True) and not _matches_any_glob(
+            rel, large_cfg.get("allow_paths", [])
+        ):
+            size = _get_staged_size(repo_root, rel)
+            if size > max_file_bytes:
+                errors.append(
+                    f"staged file exceeds size limit ({size} > {max_file_bytes} bytes): {rel}"
+                )
+                continue
+
+        if rel in binary_paths:
+            continue
+
+        blob = _get_staged_blob(repo_root, rel)
+        text = blob.decode("utf-8", errors="replace")
+        added_lines = _get_added_lines(repo_root, rel)
+        ext = os.path.splitext(rel)[1].lower()
+
+        # 3. Merge conflict markers on added/modified lines.
+        if (
+            conflict_cfg.get("enabled", True)
+            and added_lines
+            and not _matches_any_glob(rel, conflict_cfg.get("ignore_paths", []))
+        ):
+            conflict_re = CONFLICT_MD_RE if ext == ".md" else CONFLICT_CODE_RE
+            for ln, content in added_lines.items():
+                if conflict_re.match(content):
+                    errors.append(f"merge conflict marker in staged {rel}:{ln}")
+
+        # 4. High-signal plaintext secret scanning on added/modified lines.
+        if (
+            secrets_cfg.get("enabled", True)
+            and added_lines
+            and not _matches_any_glob(rel, secrets_cfg.get("ignore_paths", []))
+        ):
+            for ln, content in added_lines.items():
+                for finding in _scan_secrets_in_line(content, allow_secret_res, extra_secret_res):
+                    errors.append(f"potential secret in staged {rel}:{ln}: {finding}")
+
+        script_kind = _detect_script_kind(rel, text)
+
+        # 5. English inline comment enforcement on added/modified lines.
+        if (
+            comments_cfg.get("enabled", True)
+            and added_lines
+            and not _matches_any_glob(rel, comments_cfg.get("ignore_paths", []))
+            and (ext in comment_exts or script_kind in {"python", "shell"})
+        ):
+            comments: list[tuple[int, str]] = []
+            if script_kind == "python":
+                comments = _scan_python_comments(text)
+            elif script_kind == "shell":
+                comments = _scan_shell_comments(text)
+            elif ext in C_LIKE_COMMENT_EXTENSIONS:
+                comments = _scan_c_like_comments(text, ext)
+
+            for ln, cmt_text in comments:
+                if ln in added_lines and CJK_RE.search(cmt_text):
+                    preview = cmt_text.strip().replace("\n", " ")[:60]
+                    errors.append(
+                        f"inline code comments must be in English ({rel}:{ln}): {preview}"
+                    )
+
+        # 6. Collect staged blobs for language-specific syntax and format checks.
+        if script_kind == "python":
+            if toolchain_cfg["python"].get("ast_check", True):
+                try:
+                    ast.parse(text, filename=rel)
+                except SyntaxError as exc:
+                    errors.append(f"python syntax error in staged {rel}:{exc.lineno}: {exc.msg}")
+            if ext == ".py":
+                py_blobs[rel] = blob
+        elif ext == ".go":
+            go_blobs[rel] = blob
+        elif script_kind == "shell":
+            first_line = text.splitlines()[0] if text else ""
+            shell_bin = "sh" if re.match(r"^#!\s*(?:/usr/bin/env\s+sh|/bin/sh)\b", first_line) else "bash"
+            shell_blobs[rel] = (blob, shell_bin)
+        elif ext == ".json" and toolchain_cfg["json"].get("syntax_check", True):
+            if not _matches_any_glob(rel, toolchain_cfg["json"].get("ignore_paths", [])):
+                try:
+                    json.loads(text)
+                except json.JSONDecodeError as exc:
+                    errors.append(
+                        f"invalid JSON in staged {rel}:{exc.lineno}:{exc.colno}: {exc.msg}"
+                    )
+
+    # Python ruff checks.
+    py_cfg = toolchain_cfg["python"]
+    _run_staged_ruff(
+        repo_root,
+        py_blobs,
+        str(py_cfg.get("ruff", "auto")),
+        str(py_cfg.get("missing_tool", "warn")),
+        errors,
+    )
+
+    # Go gofmt checks.
+    go_cfg = toolchain_cfg["go"]
+    if go_blobs and str(go_cfg.get("gofmt", "auto")) != "off":
+        gofmt_bin = shutil.which("gofmt")
+        if gofmt_bin is None:
+            _handle_missing_tool(
+                str(go_cfg.get("missing_tool", "warn")),
+                "gofmt not found; skipping Go formatting check.",
+                errors,
+            )
+        else:
+            for rel, blob in go_blobs.items():
+                proc = subprocess.run([gofmt_bin], input=blob, capture_output=True)
+                if proc.returncode != 0:
+                    err_msg = proc.stderr.decode("utf-8", errors="replace").strip()
+                    errors.append(f"gofmt parse error in staged {rel}: {err_msg}")
+                elif proc.stdout != blob:
+                    errors.append(f"gofmt required on staged file: {rel}")
+
+    # Shell syntax checks.
+    shell_cfg = toolchain_cfg["shell"]
+    if shell_blobs and shell_cfg.get("syntax_check", True):
+        for rel, (blob, shell_bin) in shell_blobs.items():
+            resolved = shutil.which(shell_bin)
+            if resolved is None:
+                _handle_missing_tool(
+                    str(shell_cfg.get("missing_tool", "warn")),
+                    f"{shell_bin} not found; skipping syntax check for {rel}.",
+                    errors,
+                )
+                continue
+            proc = subprocess.run([resolved, "-n"], input=blob, capture_output=True)
+            if proc.returncode != 0:
+                err_msg = proc.stderr.decode("utf-8", errors="replace").strip()
+                errors.append(f"{shell_bin} syntax error in staged {rel}: {err_msg}")
+
+    # 7. Custom commands and optional local project hook.
+    _run_custom_commands(repo_root, staged_paths, cfg.get("custom_commands", []), errors)
+
+    local_hook = repo_root / ".githooks" / "pre-commit.local"
+    if local_hook.is_file() and os.access(local_hook, os.X_OK):
+        proc = subprocess.run([str(local_hook)], cwd=repo_root)
+        if proc.returncode != 0:
+            errors.append(f".githooks/pre-commit.local failed with exit code {proc.returncode}")
+
+    if errors:
+        sys.stderr.write("pre-commit checks failed:\n")
+        for err in errors:
+            sys.stderr.write(f"  - {err}\n")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

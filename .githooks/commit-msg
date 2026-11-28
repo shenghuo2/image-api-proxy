@@ -1,0 +1,192 @@
+#!/usr/bin/env python3
+# git-conventions-managed: version=1.0.0
+"""Validate commit messages against the repository Git commit conventions."""
+
+from __future__ import annotations
+
+import copy
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "allowed_types": [
+        "feat",
+        "fix",
+        "docs",
+        "style",
+        "refactor",
+        "perf",
+        "test",
+        "build",
+        "ci",
+        "chore",
+    ],
+    "allowed_scopes": [],
+    "max_subject_length": 100,
+    "require_chinese_subject": True,
+    "require_chinese_body": False,
+    "exempt_prefixes": ["Merge ", "Revert "],
+    "forbid_co_authored_by": True,
+    "forbidden_trailers": [
+        r"^\s*co-authored-by\s*:",
+        r"^\s*generated-by\s*:",
+        r"^\s*ai-assisted-by\s*:",
+    ],
+}
+
+CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+TRAILER_LINE_RE = re.compile(r"^[A-Za-z0-9-]+:\s+\S+")
+SCISSORS_LINE = "# ------------------------ >8 ------------------------"
+
+
+def _resolve_repo_root() -> Path:
+    """Resolve the repository root via git, falling back to the hook parent."""
+    try:
+        out = subprocess.check_output(
+            ["git", "rev-parse", "--show-toplevel"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+        if out:
+            return Path(out)
+    except (subprocess.CalledProcessError, OSError):
+        pass
+    return Path(__file__).resolve().parent.parent
+
+
+def _load_config(repo_root: Path) -> dict[str, Any]:
+    """Load commit_msg configuration merged with built-in defaults."""
+    cfg = copy.deepcopy(DEFAULT_CONFIG)
+    candidates = [
+        repo_root / ".githooks" / "config.json",
+        Path(__file__).resolve().parent / "config.json",
+    ]
+    for path in candidates:
+        if path.is_file():
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                sys.stderr.write(f"commit-msg: invalid config {path}: {exc}\n")
+                sys.exit(1)
+            section = raw.get("commit_msg", {})
+            if isinstance(section, dict):
+                cfg.update(section)
+            break
+    return cfg
+
+
+def _clean_lines(raw: str) -> list[str]:
+    """Strip git scissors footer, comment lines, and leading/trailing blanks."""
+    lines: list[str] = []
+    for line in raw.splitlines():
+        if line == SCISSORS_LINE:
+            break
+        if line.startswith("#"):
+            continue
+        lines.append(line.rstrip())
+    while lines and lines[0] == "":
+        lines.pop(0)
+    while lines and lines[-1] == "":
+        lines.pop()
+    return lines
+
+
+def _fail(reason: str, allowed_types: list[str]) -> int:
+    """Print a concise formatting guide and return failure exit code."""
+    types_str = ", ".join(allowed_types)
+    sys.stderr.write(
+        f"commit-msg: {reason}\n"
+        "Expected format: <type>(<scope>): <中文简述> (scope optional)\n"
+        f"Allowed types: {types_str}\n"
+        "Examples:\n"
+        "  feat(auth): 新增 OAuth2 登录回调与令牌刷新\n"
+        "  docs: 补充本地调试与环境变量说明\n"
+    )
+    return 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Validate the commit message file passed by Git."""
+    args = sys.argv[1:] if argv is None else argv
+    if not args:
+        return _fail("missing commit message file argument.", DEFAULT_CONFIG["allowed_types"])
+
+    msg_path = Path(args[0])
+    try:
+        raw = msg_path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return _fail(f"unable to read commit message file ({exc}).", DEFAULT_CONFIG["allowed_types"])
+
+    repo_root = _resolve_repo_root()
+    cfg = _load_config(repo_root)
+    allowed_types = [str(t) for t in cfg.get("allowed_types", DEFAULT_CONFIG["allowed_types"])]
+
+    lines = _clean_lines(raw)
+    if not lines:
+        return _fail("commit message cannot be empty.", allowed_types)
+
+    trailer_patterns: list[re.Pattern[str]] = []
+    if cfg.get("forbid_co_authored_by", True):
+        trailer_patterns.append(re.compile(r"^\s*co-authored-by\s*:", re.IGNORECASE))
+    for raw_pat in cfg.get("forbidden_trailers", []):
+        trailer_patterns.append(re.compile(str(raw_pat), re.IGNORECASE))
+
+    for line in lines:
+        for pat in trailer_patterns:
+            if pat.search(line):
+                return _fail(f"forbidden commit trailer detected: {line.strip()!r}", allowed_types)
+
+    subject = lines[0]
+    exempt_prefixes = tuple(str(p) for p in cfg.get("exempt_prefixes", []))
+    if exempt_prefixes and subject.startswith(exempt_prefixes):
+        return 0
+
+    escaped_types = "|".join(re.escape(t) for t in allowed_types)
+    subject_re = re.compile(
+        rf"^(?P<type>{escaped_types})(?:\((?P<scope>[a-z0-9_/-]+)\))?!?: (?P<desc>.+)$"
+    )
+    match = subject_re.match(subject)
+    if not match:
+        return _fail(f"invalid subject format: {subject!r}", allowed_types)
+
+    allowed_scopes = [str(s) for s in cfg.get("allowed_scopes", [])]
+    scope = match.group("scope")
+    if allowed_scopes and scope is not None and scope not in allowed_scopes:
+        return _fail(
+            f"scope {scope!r} is not in allowed_scopes ({', '.join(allowed_scopes)}).",
+            allowed_types,
+        )
+
+    max_len = int(cfg.get("max_subject_length", 0) or 0)
+    if max_len > 0 and len(subject) > max_len:
+        return _fail(
+            f"subject length {len(subject)} exceeds max_subject_length ({max_len}).",
+            allowed_types,
+        )
+
+    description = match.group("desc")
+    if cfg.get("require_chinese_subject", True) and not CJK_RE.search(description):
+        return _fail(
+            f"subject description must contain Chinese characters: {subject!r}",
+            allowed_types,
+        )
+
+    if cfg.get("require_chinese_body", False):
+        body_lines = [
+            ln for ln in lines[1:] if ln.strip() and not TRAILER_LINE_RE.match(ln.strip())
+        ]
+        if body_lines and not CJK_RE.search("\n".join(body_lines)):
+            return _fail(
+                "commit body must contain Chinese characters when present.",
+                allowed_types,
+            )
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
