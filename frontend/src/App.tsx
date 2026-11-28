@@ -213,7 +213,8 @@ function QuotaBand({ quota, error, onRefresh, refreshing }: { quota: AdminQuota 
   const known = (quota?.known_account_count ?? 0) > 0
   const hasPlana = (quota?.plana_account_count ?? 0) > 0
   const planaKnown = (quota?.plana_known_account_count ?? 0) > 0
-  const planaOwing = (quota?.plana_wallet_fen_total ?? 0) < 0
+  const planaWalletKnown = (quota?.plana_wallet_known_account_count ?? 0) > 0
+  const planaOwing = planaWalletKnown && (quota?.plana_wallet_fen_total ?? 0) < 0
   const rows = [
     { label: '订阅点数', projected: quota?.projected_fixed_anlas ?? 0, allocated: quota?.allocated_fixed_anlas ?? 0, available: quota?.unallocated_fixed_anlas ?? 0, unlimited: quota?.unlimited_fixed_keys ?? 0, tone: 'blue' },
     { label: '付费购入点数', projected: quota?.projected_purchased_anlas ?? 0, allocated: quota?.allocated_purchased_anlas ?? 0, available: quota?.unallocated_purchased_anlas ?? 0, unlimited: quota?.unlimited_purchased_keys ?? 0, tone: 'orange' },
@@ -258,8 +259,8 @@ function QuotaBand({ quota, error, onRefresh, refreshing }: { quota: AdminQuota 
         </div>
         <div className="quota-column">
           <div className="quota-name"><span className="legend-dot orange" />Plana 钱包余额</div>
-          <strong className={planaOwing ? 'owing' : undefined}>{planaKnown ? fmtYuanFen(quota?.plana_wallet_fen_total ?? 0) : '—'}</strong>
-          <span className="quota-caption">{planaOwing ? '当前钱包欠费 · 按中转规则扣费' : '上游钱包余额，不阻断本地分配'}</span>
+          <strong className={planaOwing ? 'owing' : undefined}>{planaWalletKnown ? fmtYuanFen(quota?.plana_wallet_fen_total ?? 0) : '—'}</strong>
+          <span className="quota-caption">{!planaWalletKnown ? '待生图响应头同步（/user/subscription 仅返回点数）' : planaOwing ? '当前钱包欠费 · 按中转规则扣费' : '上游钱包余额，不阻断本地分配'}</span>
           <div className="quota-spacer" />
           <div className="quota-meta"><span>其它中转分配 <b>{fmt(quota?.relay_allocated_anlas ?? 0)}</b></span><span>全局已分配 <b>{fmt(quota?.total_allocated_anlas ?? 0)}</b></span></div>
         </div>

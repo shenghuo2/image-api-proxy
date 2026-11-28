@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"net/http"
 	"strconv"
@@ -46,34 +47,108 @@ func clonePlanaBalance(b *planaBalance) *planaBalance {
 	return &copyVal
 }
 
+func trimFoldPrefix(s, prefix string) (string, bool) {
+	if len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix) {
+		return s[len(prefix):], true
+	}
+	return s, false
+}
+
+func trimFoldSuffix(s, suffix string) (string, bool) {
+	if len(s) >= len(suffix) && strings.EqualFold(s[len(s)-len(suffix):], suffix) {
+		return s[:len(s)-len(suffix)], true
+	}
+	return s, false
+}
+
 func parseFiniteHeaderFloat(headers http.Header, name string) (float64, bool) {
 	raw := strings.TrimSpace(headers.Get(name))
 	if raw == "" {
 		return 0, false
 	}
-	value, err := strconv.ParseFloat(raw, 64)
+	cleaned := strings.ReplaceAll(raw, ",", "")
+	sign := ""
+	if strings.HasPrefix(cleaned, "-") || strings.HasPrefix(cleaned, "+") {
+		sign = cleaned[:1]
+		cleaned = strings.TrimSpace(cleaned[1:])
+	}
+	for {
+		trimmed := cleaned
+		for _, prefix := range []string{"¥", "￥", "$", "CNY", "RMB"} {
+			if next, ok := trimFoldPrefix(trimmed, prefix); ok {
+				trimmed = strings.TrimSpace(next)
+			}
+		}
+		if trimmed == cleaned {
+			break
+		}
+		cleaned = trimmed
+	}
+	if sign == "" && (strings.HasPrefix(cleaned, "-") || strings.HasPrefix(cleaned, "+")) {
+		sign = cleaned[:1]
+		cleaned = strings.TrimSpace(cleaned[1:])
+	}
+	for {
+		trimmed := cleaned
+		for _, suffix := range []string{"元", "点", "points", "pts", "CNY", "RMB"} {
+			if next, ok := trimFoldSuffix(trimmed, suffix); ok {
+				trimmed = strings.TrimSpace(next)
+			}
+		}
+		if trimmed == cleaned {
+			break
+		}
+		cleaned = trimmed
+	}
+	if cleaned == "" {
+		return 0, false
+	}
+	if sign == "-" {
+		cleaned = "-" + cleaned
+	}
+	value, err := strconv.ParseFloat(cleaned, 64)
 	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) {
 		return 0, false
 	}
 	return value, true
 }
 
+func truncatePlanaHeaderValue(raw string, limit int) string {
+	raw = strings.TrimSpace(raw)
+	if limit <= 0 || len(raw) <= limit {
+		return raw
+	}
+	return raw[:limit] + "..."
+}
+
 func parsePlanaHeaders(headers http.Header) *planaBalance {
 	bal := &planaBalance{}
 	hasAny := false
-	if points, ok := parseFiniteHeaderFloat(headers, "X-Plana-Points"); ok {
-		bal.Points = &points
-		hasAny = true
+	if raw := strings.TrimSpace(headers.Get("X-Plana-Points")); raw != "" {
+		if points, ok := parseFiniteHeaderFloat(headers, "X-Plana-Points"); ok {
+			bal.Points = &points
+			hasAny = true
+		} else {
+			slog.Warn("plana response header unparseable", "header", "X-Plana-Points", "value", truncatePlanaHeaderValue(raw, 64))
+		}
 	}
-	if balance, ok := parseFiniteHeaderFloat(headers, "X-Plana-Balance"); ok {
-		bal.WalletYuan = &balance
-		fen := int64(math.Round(balance * 100))
-		bal.WalletFen = &fen
-		hasAny = true
+	if raw := strings.TrimSpace(headers.Get("X-Plana-Balance")); raw != "" {
+		if balance, ok := parseFiniteHeaderFloat(headers, "X-Plana-Balance"); ok {
+			bal.WalletYuan = &balance
+			fen := int64(math.Round(balance * 100))
+			bal.WalletFen = &fen
+			hasAny = true
+		} else {
+			slog.Warn("plana response header unparseable", "header", "X-Plana-Balance", "value", truncatePlanaHeaderValue(raw, 64))
+		}
 	}
-	if price, ok := parseFiniteHeaderFloat(headers, "X-Plana-Price"); ok {
-		bal.LastPriceYuan = &price
-		hasAny = true
+	if raw := strings.TrimSpace(headers.Get("X-Plana-Price")); raw != "" {
+		if price, ok := parseFiniteHeaderFloat(headers, "X-Plana-Price"); ok {
+			bal.LastPriceYuan = &price
+			hasAny = true
+		} else {
+			slog.Warn("plana response header unparseable", "header", "X-Plana-Price", "value", truncatePlanaHeaderValue(raw, 64))
+		}
 	}
 	if !hasAny {
 		return nil
@@ -257,6 +332,31 @@ func (h *ManagedHandler) fetchPlanaQuota(ctx context.Context, origin, token stri
 }
 
 func (h *ManagedHandler) publishPlanaQuota(accountID string, quota upstreamQuota, refreshed time.Time) *quotaSnapshot {
+	if prev := h.quotas[accountID]; prev != nil && prev.Official.Plana != nil {
+		if quota.Plana == nil {
+			quota.Plana = &planaBalance{}
+		}
+		if quota.Plana.Points == nil && prev.Official.Plana.Points != nil {
+			v := *prev.Official.Plana.Points
+			quota.Plana.Points = &v
+		}
+		if quota.Plana.WalletYuan == nil && prev.Official.Plana.WalletYuan != nil {
+			v := *prev.Official.Plana.WalletYuan
+			quota.Plana.WalletYuan = &v
+		}
+		if quota.Plana.WalletFen == nil && prev.Official.Plana.WalletFen != nil {
+			v := *prev.Official.Plana.WalletFen
+			quota.Plana.WalletFen = &v
+		}
+		if quota.Plana.LastPriceYuan == nil && prev.Official.Plana.LastPriceYuan != nil {
+			v := *prev.Official.Plana.LastPriceYuan
+			quota.Plana.LastPriceYuan = &v
+		}
+		quota.Plana.Known = quota.Plana.Points != nil || quota.Plana.WalletYuan != nil
+		if quota.Plana.Source == "" && prev.Official.Plana.Source != "" {
+			quota.Plana.Source = prev.Official.Plana.Source
+		}
+	}
 	known := quota.Plana != nil && quota.Plana.Known
 	snapshot := &quotaSnapshot{
 		Official:        quota,

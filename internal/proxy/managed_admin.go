@@ -353,7 +353,7 @@ func (h *ManagedHandler) serveAdminQuota(w http.ResponseWriter, r *http.Request,
 	accountErrors := make([]map[string]string, 0)
 	var fixedAllocated, purchasedAllocated int64
 	var unknownAccounts, knownAccounts int
-	var planaCount, planaKnownCount int
+	var planaCount, planaKnownCount, planaWalletKnownCount int
 	var planaPointsTotal float64
 	var planaWalletFenTotal, planaAllocatedAnlas, relayAllocatedAnlas int64
 	var opusPurchasedPercentTotal float64
@@ -382,6 +382,7 @@ func (h *ManagedHandler) serveAdminQuota(w http.ResponseWriter, r *http.Request,
 				planaPointsTotal += *current.Official.Plana.Points
 			}
 			if current.Official.Plana.WalletFen != nil {
+				planaWalletKnownCount++
 				planaWalletFenTotal += *current.Official.Plana.WalletFen
 			}
 		}
@@ -456,6 +457,7 @@ func (h *ManagedHandler) serveAdminQuota(w http.ResponseWriter, r *http.Request,
 	jsonReply(w, http.StatusOK, map[string]any{
 		"known_account_count": knownAccounts, "unknown_balance_account_count": unknownAccounts,
 		"plana_account_count": planaCount, "plana_known_account_count": planaKnownCount,
+		"plana_wallet_known_account_count": planaWalletKnownCount,
 		"plana_points_total": planaPointsTotal, "plana_wallet_fen_total": planaWalletFenTotal,
 		"plana_wallet_yuan_total":           float64(planaWalletFenTotal) / 100.0,
 		"plana_allocated_anlas":             planaAllocatedAnlas,

@@ -597,3 +597,131 @@ func TestNAIv125ProtocolUpgrades(t *testing.T) {
 		t.Fatalf("unexpected log sanitization or action: %v", latestLog)
 	}
 }
+
+func TestPlanaRefreshPreservesCapturedWalletAndParsesDecoratedHeaders(t *testing.T) {
+	hdr := make(http.Header)
+	hdr.Set("X-Plana-Balance", "-¥3.27")
+	hdr.Set("X-Plana-Price", "0.05元")
+	hdr.Set("X-Plana-Points", "791.0")
+	bal := parsePlanaHeaders(hdr)
+	if bal == nil || !bal.Known || bal.WalletFen == nil || *bal.WalletFen != -327 || bal.LastPriceYuan == nil || *bal.LastPriceYuan != 0.05 || bal.Points == nil || *bal.Points != 791 {
+		t.Fatalf("unexpected parsed decorated headers: %+v", bal)
+	}
+	hdr2 := make(http.Header)
+	hdr2.Set("X-Plana-Balance", "¥12.34")
+	bal2 := parsePlanaHeaders(hdr2)
+	if bal2 == nil || bal2.WalletFen == nil || *bal2.WalletFen != 1234 || bal2.WalletYuan == nil || *bal2.WalletYuan != 12.34 {
+		t.Fatalf("unexpected parsed ¥12.34 header: %+v", bal2)
+	}
+
+	var fixedPoints atomic.Int64
+	fixedPoints.Store(791)
+	var emitWalletHeader atomic.Bool
+	planaUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/user/subscription":
+			jsonReply(w, http.StatusOK, map[string]any{
+				"tier":   3,
+				"active": true,
+				"trainingStepsLeft": map[string]any{
+					"fixedTrainingStepsLeft": fixedPoints.Load(),
+					"purchasedTrainingSteps": 0,
+				},
+				"isGracePeriod": false,
+			})
+		case "/ai/generate-image":
+			if emitWalletHeader.Load() {
+				w.Header().Set("X-Plana-Points", "789")
+				w.Header().Set("X-Plana-Balance", "-¥3.27")
+				w.Header().Set("X-Plana-Price", "0.05元")
+			}
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(archiveTestPNG(color.White))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer planaUpstream.Close()
+
+	officialUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "official disabled", http.StatusServiceUnavailable)
+	}))
+	defer officialUpstream.Close()
+
+	h, err := NewManaged(ManagedConfig{
+		AdminKey:      testAdminKey,
+		NovelAIToken:  testNAIToken,
+		StatePath:     filepath.Join(t.TempDir(), "keys.json"),
+		ImageUpstream: officialUpstream.URL,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(h.BeginDrain)
+	server := httptest.NewServer(h)
+	defer server.Close()
+
+	// Disable official default account so only Plana account is active.
+	doManaged(t, managedRequest(t, http.MethodPut, server.URL+"/admin/accounts/"+defaultAccountID, testAdminKey, map[string]any{
+		"enabled": false,
+	}), http.StatusOK)
+
+	createdAcct := doManaged(t, managedRequest(t, http.MethodPost, server.URL+"/admin/accounts", testAdminKey, map[string]any{
+		"name":                    "plana-live-like",
+		"provider":                "plana",
+		"origin":                  planaUpstream.URL,
+		"token":                   "pk-test-plana-live-like-token-1234",
+		"enabled":                 true,
+		"enabled_models":          []string{"nai-diffusion-5-full"},
+		"relay_image_operations":  true,
+	}), http.StatusCreated)
+	planaID := createdAcct["id"].(string)
+
+	// Before any X-Plana-Balance header: points known, wallet unknown.
+	adminQuota1 := doManaged(t, managedRequest(t, http.MethodPost, server.URL+"/admin/quota/refresh", testAdminKey, nil), http.StatusOK)
+	if adminQuota1["plana_known_account_count"].(float64) != 1 || adminQuota1["plana_wallet_known_account_count"].(float64) != 0 {
+		t.Fatalf("expected plana_known=1 and plana_wallet_known=0 before header capture, got %v", adminQuota1)
+	}
+	if adminQuota1["plana_points_total"].(float64) != 791 {
+		t.Fatalf("expected plana_points_total=791, got %v", adminQuota1["plana_points_total"])
+	}
+
+	clientKey := doManaged(t, managedRequest(t, http.MethodPost, server.URL+"/admin/keys", testAdminKey, map[string]any{
+		"name": "k", "account_id": planaID,
+		"allow_fixed_anlas": true, "fixed_anlas_limit": 500,
+	}), http.StatusCreated)["key"].(string)
+
+	emitWalletHeader.Store(true)
+	genResp, err := http.DefaultClient.Do(managedRequest(t, http.MethodPost, server.URL+"/ai/generate-image", clientKey, map[string]any{
+		"model": "nai-diffusion-5-full", "action": "generate",
+		"parameters": map[string]any{"width": 832, "height": 1216, "steps": 28, "n_samples": 1},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = genResp.Body.Close()
+	if genResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 generation, got %d", genResp.StatusCode)
+	}
+
+	// Simulate subsequent /user/subscription refresh returning only fixed points 787 (no wallet fields).
+	fixedPoints.Store(787)
+	quota, err := h.fetchPlanaQuota(context.Background(), planaUpstream.URL, "pk-test-plana-live-like-token-1234")
+	if err != nil {
+		t.Fatalf("fetchPlanaQuota failed: %v", err)
+	}
+	snap := h.publishPlanaQuota(planaID, quota, h.quotas[planaID].Refreshed)
+	if snap.Official.Plana == nil || snap.Official.Plana.Points == nil || *snap.Official.Plana.Points != 787 {
+		t.Fatalf("expected updated points=787, got %+v", snap.Official.Plana)
+	}
+	if snap.Official.Plana.WalletFen == nil || *snap.Official.Plana.WalletFen != -327 ||
+		snap.Official.Plana.WalletYuan == nil || *snap.Official.Plana.WalletYuan != -3.27 ||
+		snap.Official.Plana.LastPriceYuan == nil || *snap.Official.Plana.LastPriceYuan != 0.05 {
+		t.Fatalf("expected captured wallet/price preserved across subscription refresh, got %+v", snap.Official.Plana)
+	}
+
+	adminQuota2 := doManaged(t, managedRequest(t, http.MethodGet, server.URL+"/admin/quota", testAdminKey, nil), http.StatusOK)
+	if adminQuota2["plana_known_account_count"].(float64) != 1 || adminQuota2["plana_wallet_known_account_count"].(float64) != 1 || adminQuota2["plana_wallet_fen_total"].(float64) != -327 {
+		t.Fatalf("expected wallet known in admin quota after header capture, got %v", adminQuota2)
+	}
+}

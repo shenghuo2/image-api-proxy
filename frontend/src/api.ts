@@ -71,6 +71,7 @@ export interface AdminQuota {
   unknown_balance_account_count: number
   plana_account_count?: number
   plana_known_account_count?: number
+  plana_wallet_known_account_count?: number
   plana_points_total?: number
   plana_wallet_fen_total?: number
   plana_wallet_yuan_total?: number
