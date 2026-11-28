@@ -33,7 +33,7 @@
 
 ### Docker / VPS（推荐）
 
-本分支版本为 **v0.1.6-relay-compat-3**，镜像标签为 `shenghuo2/novelai-api-proxy:v0.1.6-relay-compat-3`。新增 **Plana 中转站** 独立接入（原生支持文生图、图生图、重绘、流式生成、V5 超分与 Vibe 编码，并自动查询上游点数与钱包余额展示在面板中）、同步 NAI v1.2.5 协议兼容（V5 最多 16 张 Director 参考图、V5 超分 1–4 点分级计费、Opus `purchasedPercent` 加购额度、重绘强度字段兼容）以及向下级透出 `allocated_anlas` / `proxy_allocation` 分配信息。升级前请阅读 [版本记录](CHANGELOG.md#v016-relay-compat-3)。
+本分支版本为 **v0.1.6-relay-compat-4**，镜像标签为 `shenghuo2/novelai-api-proxy:v0.1.6-relay-compat-4`。在 `v0.1.6-relay-compat-3` 的 **Plana 中转站** 接入、NAI v1.2.5 协议兼容与向下级透出 `allocated_anlas` / `proxy_allocation` 的基础上，完成管理面板 UI/UX 改版，并修复 Plana 定时刷新保留钱包余额、`X-Plana-*` 响应头放宽解析及总览页钱包未同步状态展示。升级前请阅读 [版本记录](CHANGELOG.md#v016-relay-compat-4)。
 
 按 [Docker 部署教程](docs/USAGE.md) 安装并启动。教程包含 Docker Compose、单容器、持久化存储、HTTPS 反向代理及升级说明。
 

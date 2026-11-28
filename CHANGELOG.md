@@ -1,5 +1,14 @@
 # 版本记录
 
+## v0.1.6-relay-compat-4
+
+本版包含管理面板 UI/UX 改版与 Plana 中转站余额同步修复。
+
+- 管理面板 UI/UX 改版：重构概览、账号管理卡片视图、密钥管理、任务队列、请求日志、图库归档与热力图的视觉与交互布局。
+- 改进 Plana 中转站余额同步与展示：定时或手动刷新 `/user/subscription` 时保留生图响应头已捕获的钱包余额与上次消费单价，不再被纯点数刷新覆盖；放宽 `X-Plana-Points` / `X-Plana-Balance` / `X-Plana-Price` 响应头解析（兼容货币符号、正负号、千分位逗号及单位后缀），无法解析时记录告警日志。
+- `/admin/quota` 新增 `plana_wallet_known_account_count`，总览页在尚未捕获 `X-Plana-Balance` 响应头前显示 `—` 而非 `¥0.00`。
+- 默认镜像更新为 `shenghuo2/novelai-api-proxy:v0.1.6-relay-compat-4`，支持 `linux/amd64` 和 `linux/arm64`。从 `v0.1.6-relay-compat-3` 升级无新增数据库结构变更（保持结构版本 4）。
+
 ## v0.1.6-relay-compat-3
 
 本版新增 **Plana 中转站** 独立上游类型、同步 Plana-App v1.2.5 的 NovelAI 协议升级，并向调用方透出本代理分配额度明细。
