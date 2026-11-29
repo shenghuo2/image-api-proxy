@@ -176,13 +176,9 @@
         "frontend/tsconfig.json"
       ],
       "command": [
-        "npm",
-        "--prefix",
-        "frontend",
-        "exec",
-        "--no",
-        "--",
-        "tsc",
+        "./frontend/node_modules/.bin/tsc",
+        "-p",
+        "frontend/tsconfig.json",
         "--noEmit"
       ]
     }
