@@ -361,6 +361,7 @@ func (h *ManagedHandler) publishPlanaQuota(accountID string, quota upstreamQuota
 	snapshot := &quotaSnapshot{
 		Official:        quota,
 		LocalBudgetOnly: true,
+		PlanaOpus:       true,
 		UnknownBalance:  !known,
 		Refreshed:       refreshed,
 	}
@@ -377,6 +378,7 @@ func (h *ManagedHandler) applyPlanaResponseBalance(accountID string, headers htt
 	if snapshot == nil {
 		snapshot = &quotaSnapshot{
 			LocalBudgetOnly: true,
+			PlanaOpus:       true,
 			UnknownBalance:  true,
 			Official:        upstreamQuota{Active: true, Tier: 3},
 		}
@@ -407,6 +409,7 @@ func (h *ManagedHandler) applyPlanaResponseBalance(accountID string, headers htt
 	}
 	snapshot.Official.Plana = bal
 	snapshot.LocalBudgetOnly = true
+	snapshot.PlanaOpus = true
 	snapshot.UnknownBalance = !bal.Known
 	snapshot.Refreshed = time.Now()
 	h.quotas[accountID] = snapshot

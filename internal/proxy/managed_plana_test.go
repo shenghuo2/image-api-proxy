@@ -667,13 +667,13 @@ func TestPlanaRefreshPreservesCapturedWalletAndParsesDecoratedHeaders(t *testing
 	}), http.StatusOK)
 
 	createdAcct := doManaged(t, managedRequest(t, http.MethodPost, server.URL+"/admin/accounts", testAdminKey, map[string]any{
-		"name":                    "plana-live-like",
-		"provider":                "plana",
-		"origin":                  planaUpstream.URL,
-		"token":                   "pk-test-plana-live-like-token-1234",
-		"enabled":                 true,
-		"enabled_models":          []string{"nai-diffusion-5-full"},
-		"relay_image_operations":  true,
+		"name":                   "plana-live-like",
+		"provider":               "plana",
+		"origin":                 planaUpstream.URL,
+		"token":                  "pk-test-plana-live-like-token-1234",
+		"enabled":                true,
+		"enabled_models":         []string{"nai-diffusion-5-full"},
+		"relay_image_operations": true,
 	}), http.StatusCreated)
 	planaID := createdAcct["id"].(string)
 
@@ -689,6 +689,7 @@ func TestPlanaRefreshPreservesCapturedWalletAndParsesDecoratedHeaders(t *testing
 	clientKey := doManaged(t, managedRequest(t, http.MethodPost, server.URL+"/admin/keys", testAdminKey, map[string]any{
 		"name": "k", "account_id": planaID,
 		"allow_fixed_anlas": true, "fixed_anlas_limit": 500,
+		"allow_opus": true, "opus_limit_images": 10,
 	}), http.StatusCreated)["key"].(string)
 
 	emitWalletHeader.Store(true)
@@ -723,5 +724,249 @@ func TestPlanaRefreshPreservesCapturedWalletAndParsesDecoratedHeaders(t *testing
 	adminQuota2 := doManaged(t, managedRequest(t, http.MethodGet, server.URL+"/admin/quota", testAdminKey, nil), http.StatusOK)
 	if adminQuota2["plana_known_account_count"].(float64) != 1 || adminQuota2["plana_wallet_known_account_count"].(float64) != 1 || adminQuota2["plana_wallet_fen_total"].(float64) != -327 {
 		t.Fatalf("expected wallet known in admin quota after header capture, got %v", adminQuota2)
+	}
+}
+
+func TestPlanaOpusAndOfficialPointsSplit(t *testing.T) {
+	planaUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/user/subscription":
+			jsonReply(w, http.StatusOK, map[string]any{
+				"tier":   3,
+				"active": true,
+				"trainingStepsLeft": map[string]any{
+					"fixedTrainingStepsLeft": 500,
+					"purchasedTrainingSteps": 0,
+				},
+			})
+		case "/ai/generate-image", "/ai/upscale", "/ai/encode-vibe":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(archiveTestPNG(color.White))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer planaUpstream.Close()
+
+	newAPIUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/ai/generate-image" {
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(archiveTestPNG(color.White))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer newAPIUpstream.Close()
+
+	h, err := NewManaged(ManagedConfig{
+		AdminKey:  testAdminKey,
+		StatePath: filepath.Join(t.TempDir(), "keys.json"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(h.BeginDrain)
+	server := httptest.NewServer(h)
+	defer server.Close()
+
+	planaID := doManaged(t, managedRequest(t, http.MethodPost, server.URL+"/admin/accounts", testAdminKey, map[string]any{
+		"name": "Plana Split", "provider": providerPlana, "origin": planaUpstream.URL,
+		"token": "pk-plana-split-test-token-1234", "enabled_models": []string{"nai-diffusion-5-full", "nai-diffusion-5-curated"},
+		"relay_image_operations": true,
+	}), http.StatusCreated)["id"].(string)
+
+	newAPIID := doManaged(t, managedRequest(t, http.MethodPost, server.URL+"/admin/accounts", testAdminKey, map[string]any{
+		"name": "NewAPI Unchanged", "provider": providerNewAPI, "origin": newAPIUpstream.URL,
+		"token": "sk-newapi-split-test-token-1234", "enabled_models": []string{"nai-diffusion-5-full"},
+	}), http.StatusCreated)["id"].(string)
+
+	// 1. Percent-mode Opus must be rejected on Plana accounts.
+	doManaged(t, managedRequest(t, http.MethodPost, server.URL+"/admin/keys", testAdminKey, map[string]any{
+		"name": "bad-percent", "account_id": planaID,
+		"allow_opus": true, "opus_limit_mode": "percent", "opus_limit_percent": 10,
+	}), http.StatusBadRequest)
+
+	// 2. Plana key without allow_opus must reject free-size generation even with plenty of Anlas.
+	noOpusResp := doManaged(t, managedRequest(t, http.MethodPost, server.URL+"/admin/keys", testAdminKey, map[string]any{
+		"name": "no-opus", "account_id": planaID,
+		"allow_fixed_anlas": true, "fixed_anlas_limit": 200,
+	}), http.StatusCreated)
+	noOpusKey := noOpusResp["key"].(string)
+	noOpusID := noOpusResp["client"].(map[string]any)["id"].(string)
+
+	freeGenBody := map[string]any{
+		"model": "nai-diffusion-5-full", "action": "generate",
+		"parameters": map[string]any{"width": 832, "height": 1216, "steps": 28, "n_samples": 1},
+	}
+	rNoOpus, err := http.DefaultClient.Do(managedRequest(t, http.MethodPost, server.URL+"/ai/generate-image", noOpusKey, freeGenBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = rNoOpus.Body.Close()
+	if rNoOpus.StatusCode != http.StatusPaymentRequired {
+		t.Fatalf("expected 402 when allow_opus is off for free-size Plana job, got %d", rNoOpus.StatusCode)
+	}
+
+	// Updating that key to percent mode must also fail with 409.
+	doManaged(t, managedRequest(t, http.MethodPut, server.URL+"/admin/keys/"+noOpusID, testAdminKey, map[string]any{
+		"allow_opus": true, "opus_limit_mode": "percent", "opus_limit_percent": 20,
+	}), http.StatusConflict)
+
+	// 3. Plana key with allow_opus=true (2 images) and allow_fixed_anlas=false:
+	// two free-size generations succeed at 0 Anlas, the third fails with 402.
+	opusOnlyResp := doManaged(t, managedRequest(t, http.MethodPost, server.URL+"/admin/keys", testAdminKey, map[string]any{
+		"name": "opus-only", "account_id": planaID,
+		"allow_opus": true, "opus_limit_images": 2,
+	}), http.StatusCreated)
+	opusOnlyKey := opusOnlyResp["key"].(string)
+
+	// Check synthesized usage & Opus headers before generation.
+	subResp := doManaged(t, managedRequest(t, http.MethodGet, server.URL+"/user/subscription", opusOnlyKey, nil), http.StatusOK)
+	if subResp["usage"] == nil {
+		t.Fatalf("expected non-null synthesized usage for Plana Opus key, got %v", subResp)
+	}
+	for i := 0; i < 2; i++ {
+		resp, err := http.DefaultClient.Do(managedRequest(t, http.MethodPost, server.URL+"/ai/generate-image", opusOnlyKey, freeGenBody))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("free generation %d returned %d", i+1, resp.StatusCode)
+		}
+	}
+	r3, err := http.DefaultClient.Do(managedRequest(t, http.MethodPost, server.URL+"/ai/generate-image", opusOnlyKey, freeGenBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = r3.Body.Close()
+	if r3.StatusCode != http.StatusPaymentRequired {
+		t.Fatalf("expected 402 after Opus limit exhausted, got %d", r3.StatusCode)
+	}
+	subExhausted := doManaged(t, managedRequest(t, http.MethodGet, server.URL+"/user/subscription", opusOnlyKey, nil), http.StatusOK)
+	if subExhausted["usage"] != nil {
+		t.Fatalf("expected nil usage after Opus limit exhausted, got %v", subExhausted["usage"])
+	}
+	qAfterExhausted := doManaged(t, managedRequest(t, http.MethodGet, server.URL+"/quota", opusOnlyKey, nil), http.StatusOK)
+	if qAfterExhausted["opus_used_images"] != float64(2) || qAfterExhausted["spent_anlas"] != float64(0) {
+		t.Fatalf("expected opus_used_images=2 and spent_anlas=0, got %v", qAfterExhausted)
+	}
+
+	// 4. Split key: allow_opus=true (5 images) + allow_fixed_anlas=true (limit 100).
+	splitResp := doManaged(t, managedRequest(t, http.MethodPost, server.URL+"/admin/keys", testAdminKey, map[string]any{
+		"name": "split-user", "account_id": planaID,
+		"allow_fixed_anlas": true, "fixed_anlas_limit": 100,
+		"allow_opus": true, "opus_limit_images": 5,
+	}), http.StatusCreated)
+	splitKey := splitResp["key"].(string)
+
+	// Also verify unlimited Opus key stats on Plana.
+	_ = doManaged(t, managedRequest(t, http.MethodPost, server.URL+"/admin/keys", testAdminKey, map[string]any{
+		"name": "unlimited-opus", "account_id": planaID,
+		"allow_opus": true, "opus_limit_images": -1,
+	}), http.StatusCreated)
+
+	adminQuota := doManaged(t, managedRequest(t, http.MethodGet, server.URL+"/admin/quota", testAdminKey, nil), http.StatusOK)
+	if adminQuota["plana_allocated_opus_images"] != float64(5) || adminQuota["plana_unlimited_opus_keys"] != float64(1) {
+		t.Fatalf("unexpected admin plana Opus totals: %v", adminQuota)
+	}
+	acctQuota := doManaged(t, managedRequest(t, http.MethodGet, server.URL+"/admin/accounts/"+planaID+"/quota", testAdminKey, nil), http.StatusOK)
+	if acctQuota["allocated_opus_images"] != float64(5) || acctQuota["unlimited_opus_keys"] != float64(1) {
+		t.Fatalf("unexpected account plana Opus stats: %v", acctQuota)
+	}
+
+	// Verify X-Proxy-Opus-* headers on /quota and /user/subscription.
+	for _, ep := range []string{"/quota", "/user/subscription"} {
+		hResp, err := http.DefaultClient.Do(managedRequest(t, http.MethodGet, server.URL+ep, splitKey, nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = hResp.Body.Close()
+		if hResp.Header.Get("X-Proxy-Opus-Allocated-Images") != "5" || hResp.Header.Get("X-Proxy-Opus-Remaining-Images") != "5" {
+			t.Fatalf("%s missing Opus headers: alloc=%q rem=%q", ep, hResp.Header.Get("X-Proxy-Opus-Allocated-Images"), hResp.Header.Get("X-Proxy-Opus-Remaining-Images"))
+		}
+	}
+
+	// 4a. Free size 832x1216 + 1 Director ref (5 Anlas) + 6 Vibes ((6-4)*2 = 4 Anlas) => 1 Opus + 9 Anlas (NOT 39!).
+	mkSlice := func(n int) []string {
+		s := make([]string, n)
+		for i := range s {
+			s[i] = "item"
+		}
+		return s
+	}
+	rExtras, err := http.DefaultClient.Do(managedRequest(t, http.MethodPost, server.URL+"/ai/generate-image", splitKey, map[string]any{
+		"model": "nai-diffusion-5-full", "action": "generate",
+		"parameters": map[string]any{
+			"width": 832, "height": 1216, "steps": 28, "n_samples": 1,
+			"director_reference_images": mkSlice(1),
+			"reference_image_multiple":  mkSlice(6),
+		},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = rExtras.Body.Close()
+	if rExtras.StatusCode != http.StatusOK {
+		t.Fatalf("free size with paid extras failed: %d", rExtras.StatusCode)
+	}
+
+	// 4b. Paid large size 1024x1536 (formula = 45 Anlas, 0 Opus).
+	rLarge, err := http.DefaultClient.Do(managedRequest(t, http.MethodPost, server.URL+"/ai/generate-image", splitKey, map[string]any{
+		"model": "nai-diffusion-5-full", "action": "generate",
+		"parameters": map[string]any{"width": 1024, "height": 1536, "steps": 28, "n_samples": 1},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = rLarge.Body.Close()
+	if rLarge.StatusCode != http.StatusOK {
+		t.Fatalf("large size failed: %d", rLarge.StatusCode)
+	}
+
+	// 4c. V5 upscale (832x1216 => 1 Anlas) + encode-vibe (2 Anlas), 0 Opus.
+	png832 := base64.StdEncoding.EncodeToString(testEncodedPNG(t, 832, 1216))
+	rUpscale, err := http.DefaultClient.Do(managedRequest(t, http.MethodPost, server.URL+"/ai/upscale", splitKey, map[string]any{
+		"model": "nai-diffusion-5-curated", "image": png832,
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = rUpscale.Body.Close()
+	if rUpscale.StatusCode != http.StatusOK {
+		t.Fatalf("upscale failed: %d", rUpscale.StatusCode)
+	}
+	rVibe, err := http.DefaultClient.Do(managedRequest(t, http.MethodPost, server.URL+"/ai/encode-vibe", splitKey, map[string]any{
+		"model": "nai-diffusion-5-full", "image": png832, "information_extracted": 1,
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = rVibe.Body.Close()
+	if rVibe.StatusCode != http.StatusOK {
+		t.Fatalf("encode-vibe failed: %d", rVibe.StatusCode)
+	}
+
+	splitQuota := doManaged(t, managedRequest(t, http.MethodGet, server.URL+"/quota", splitKey, nil), http.StatusOK)
+	if splitQuota["opus_used_images"] != float64(1) || splitQuota["spent_anlas"] != float64(57) {
+		t.Fatalf("expected opus_used_images=1 and spent_anlas=57 (9+45+1+2), got %v", splitQuota)
+	}
+
+	// 5. New API relay key must retain pure formula-Anlas billing without allow_opus.
+	newAPIKey := doManaged(t, managedRequest(t, http.MethodPost, server.URL+"/admin/keys", testAdminKey, map[string]any{
+		"name": "newapi-user", "account_id": newAPIID,
+		"allow_fixed_anlas": true, "fixed_anlas_limit": 200,
+	}), http.StatusCreated)["key"].(string)
+	rNewAPI, err := http.DefaultClient.Do(managedRequest(t, http.MethodPost, server.URL+"/ai/generate-image", newAPIKey, freeGenBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = rNewAPI.Body.Close()
+	if rNewAPI.StatusCode != http.StatusOK {
+		t.Fatalf("new_api free size without allow_opus failed: %d", rNewAPI.StatusCode)
+	}
+	newAPIQuota := doManaged(t, managedRequest(t, http.MethodGet, server.URL+"/quota", newAPIKey, nil), http.StatusOK)
+	if newAPIQuota["opus_used_images"] != float64(0) || newAPIQuota["spent_anlas"] != float64(30) {
+		t.Fatalf("expected new_api key to bill 30 formula Anlas and 0 Opus, got %v", newAPIQuota)
 	}
 }

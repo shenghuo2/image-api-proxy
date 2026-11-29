@@ -324,7 +324,18 @@ func (h *ManagedHandler) updateAccount(w http.ResponseWriter, r *http.Request, i
 			return
 		}
 		for _, key := range h.store.snapshot() {
-			if keyAccountID(key) == id && ((!key.Revoked && key.AllowOpus) || key.OpusPending > 0) {
+			if keyAccountID(key) != id {
+				continue
+			}
+			// Plana image-count Opus quotas are independent of the official fallback account.
+			if targetProvider == providerPlana {
+				if key.OpusPending > 0 || (!key.Revoked && key.AllowOpus && opusMode(key) == "percent") {
+					http.Error(w, "disable percent-mode Opus on bound keys and reconcile pending Opus before changing fallback", http.StatusConflict)
+					return
+				}
+				continue
+			}
+			if (!key.Revoked && key.AllowOpus) || key.OpusPending > 0 {
 				http.Error(w, "disable Opus on bound keys and reconcile pending Opus before changing fallback", http.StatusConflict)
 				return
 			}
@@ -476,7 +487,7 @@ func accountQuotaView(account upstreamAccount, q *quotaSnapshot, keys []clientKe
 			"allocated_anlas": fixed + purchased, "allocated_total_limit_anlas": stats.LimitTotal,
 			"unlimited_fixed_keys": stats.UnlimitedFixed, "unlimited_purchased_keys": stats.UnlimitedPurchased,
 			"unallocated_fixed_anlas": nil, "unallocated_purchased_anlas": nil,
-			"projected_opus_percent": nil, "allocated_opus_images": 0, "unallocated_opus_images": nil,
+			"projected_opus_percent": nil, "allocated_opus_images": stats.RemainingOpusImages, "unlimited_opus_keys": stats.UnlimitedOpus, "unallocated_opus_images": nil,
 			"opus_predicted": false, "opus_confirmed_at": nil, "opus_next_percent_at": nil,
 			"active": q.Official.Active, "isGracePeriod": q.Official.Grace, "tier": nil,
 			"snapshot_age_seconds": max(0, int64(time.Since(q.Refreshed).Seconds())),
@@ -501,7 +512,7 @@ func accountQuotaView(account upstreamAccount, q *quotaSnapshot, keys []clientKe
 			"allocated_anlas": fixed + purchased, "allocated_total_limit_anlas": stats.LimitTotal,
 			"unlimited_fixed_keys": stats.UnlimitedFixed, "unlimited_purchased_keys": stats.UnlimitedPurchased,
 			"unallocated_fixed_anlas": nil, "unallocated_purchased_anlas": nil,
-			"projected_opus_percent": nil, "allocated_opus_images": 0, "unallocated_opus_images": nil,
+			"projected_opus_percent": nil, "allocated_opus_images": stats.RemainingOpusImages, "unlimited_opus_keys": stats.UnlimitedOpus, "unallocated_opus_images": nil,
 			"opus_predicted": false, "opus_confirmed_at": nil, "opus_next_percent_at": nil,
 			"active": true, "isGracePeriod": false, "tier": nil, "snapshot_age_seconds": 0,
 		}
@@ -527,6 +538,6 @@ func accountQuotaView(account upstreamAccount, q *quotaSnapshot, keys []clientKe
 		"opus_confirmed_at":               q.Refreshed,
 		"opus_next_percent_at":            q.OpusNextPercentAt,
 		"active":                          q.Official.Active, "isGracePeriod": q.Official.Grace, "tier": q.Official.Tier,
-		"snapshot_age_seconds":            int64(time.Since(q.Refreshed).Seconds()),
+		"snapshot_age_seconds": int64(time.Since(q.Refreshed).Seconds()),
 	}
 }

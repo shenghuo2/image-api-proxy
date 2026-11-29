@@ -299,6 +299,7 @@ type upstreamQuota struct {
 type quotaSnapshot struct {
 	Official             upstreamQuota
 	LocalBudgetOnly      bool
+	PlanaOpus            bool
 	UnknownBalance       bool
 	Fixed                int64
 	Purchased            int64
@@ -346,7 +347,7 @@ func (h *ManagedHandler) currentQuota(ctx context.Context, accountID string, for
 			if q := h.quotas[accountID]; q != nil {
 				return q
 			}
-			return &quotaSnapshot{LocalBudgetOnly: true, UnknownBalance: true,
+			return &quotaSnapshot{LocalBudgetOnly: true, PlanaOpus: true, UnknownBalance: true,
 				Official: upstreamQuota{Active: true, Tier: 3}, Refreshed: now}
 		}
 		_, adminFetching := h.adminQuotaFetching.Load(accountID)
@@ -472,7 +473,16 @@ func (h *ManagedHandler) opusAccountCandidates(k clientKey) []upstreamAccount {
 }
 
 func (h *ManagedHandler) keyCanUseOpus(k clientKey) bool {
-	return len(h.opusAccountCandidates(k)) > 0
+	if len(h.opusAccountCandidates(k)) > 0 {
+		return true
+	}
+	id := keyAccountID(k)
+	for _, account := range h.accounts.snapshot() {
+		if !account.Disabled && account.provider() == providerPlana && (id == poolAccountID || id == account.ID) {
+			return true
+		}
+	}
+	return false
 }
 
 // Pool views combine projected balances while the job itself uses one account.
@@ -488,7 +498,9 @@ func (h *ManagedHandler) quotaForKey(ctx context.Context, k clientKey) (*quotaSn
 				if official, fallbackErr := h.currentQuota(ctx, fallback.ID, false); fallbackErr == nil {
 					combined := *official
 					combined.LocalBudgetOnly = true
+					combined.PlanaOpus = q.PlanaOpus
 					combined.UnknownBalance = q.UnknownBalance
+					combined.Official.Plana = clonePlanaBalance(q.Official.Plana)
 					return &combined, nil
 				}
 			}
@@ -506,6 +518,9 @@ func (h *ManagedHandler) quotaForKey(ctx context.Context, k clientKey) (*quotaSn
 		}
 		if q.LocalBudgetOnly || q.UnknownBalance {
 			combined.LocalBudgetOnly = true
+			if q.PlanaOpus {
+				combined.PlanaOpus = true
+			}
 			if q.UnknownBalance {
 				combined.UnknownBalance = true
 			}
@@ -631,6 +646,12 @@ func (h *ManagedHandler) serveClientQuota(w http.ResponseWriter, r *http.Request
 			view.KeyQueueLength = h.keyQueueLength(key.ID)
 			w.Header().Set("X-Proxy-Allocated-Anlas", strconv.FormatInt(view.AllocatedAnlas, 10))
 			w.Header().Set("X-Proxy-Remaining-Anlas", strconv.FormatInt(view.RemainingAnlas, 10))
+			opusAllocatedHeader := int64(0)
+			if view.AllowOpus {
+				opusAllocatedHeader = view.OpusEffectiveLimit
+			}
+			w.Header().Set("X-Proxy-Opus-Allocated-Images", strconv.FormatInt(opusAllocatedHeader, 10))
+			w.Header().Set("X-Proxy-Opus-Remaining-Images", strconv.FormatInt(view.OpusRemaining, 10))
 			jsonReply(w, http.StatusOK, view)
 			return
 		}
@@ -706,6 +727,12 @@ func (h *ManagedHandler) serveSubscription(w http.ResponseWriter, r *http.Reques
 			allocation := h.proxyAllocationView(latest)
 			w.Header().Set("X-Proxy-Allocated-Anlas", strconv.FormatInt(allocatedAnlas(latest), 10))
 			w.Header().Set("X-Proxy-Remaining-Anlas", strconv.FormatInt(remaining(latest), 10))
+			opusAllocatedHeader := int64(0)
+			if latest.AllowOpus {
+				opusAllocatedHeader = opusEffectiveLimit(latest)
+			}
+			w.Header().Set("X-Proxy-Opus-Allocated-Images", strconv.FormatInt(opusAllocatedHeader, 10))
+			w.Header().Set("X-Proxy-Opus-Remaining-Images", strconv.FormatInt(displayRemaining(h.opusRemainingForSubscription(latest)), 10))
 			jsonReply(w, http.StatusOK, map[string]any{
 				"active": q.Official.Active, "isGracePeriod": q.Official.Grace,
 				"tier": q.Official.Tier,
@@ -1090,7 +1117,23 @@ func serveImageResponse(proxy *httputil.ReverseProxy, w http.ResponseWriter, r *
 }
 
 func projectedUsage(q *quotaSnapshot, opusImages int64) json.RawMessage {
-	if len(q.Official.Usage) == 0 || opusImages == 0 {
+	if opusImages == 0 {
+		return nil
+	}
+	if len(q.Official.Usage) == 0 {
+		if q.PlanaOpus {
+			value := float64(100)
+			if opusImages > 0 {
+				value = min(value, float64(opusImages)*100/opusFullImages)
+			}
+			data, err := json.Marshal(map[string]any{
+				"percent":    value,
+				"isNegative": false,
+			})
+			if err == nil {
+				return data
+			}
+		}
 		return nil
 	}
 	var usage map[string]json.RawMessage

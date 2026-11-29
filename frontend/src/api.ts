@@ -76,6 +76,8 @@ export interface AdminQuota {
   plana_wallet_fen_total?: number
   plana_wallet_yuan_total?: number
   plana_allocated_anlas?: number
+  plana_allocated_opus_images?: number
+  plana_unlimited_opus_keys?: number
   relay_allocated_anlas?: number
   total_allocated_anlas?: number
   unattributed_pool_fixed_anlas?: number
@@ -129,6 +131,7 @@ export interface AccountQuota {
   projected_opus_percent: number | null
   upstream_opus_purchased_percent?: number
   allocated_opus_images: number
+  unlimited_opus_keys?: number
   unallocated_opus_images: number | null
   opus_predicted: boolean
   opus_confirmed_at: string

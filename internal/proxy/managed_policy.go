@@ -92,9 +92,20 @@ func chooseReservation(k clientKey, cost jobCost, q *quotaSnapshot) (reservation
 	var hold reservation
 	paid := cost.Full
 	if q.LocalBudgetOnly {
-		paid = cost.FormulaAnlas
-		if paid <= 0 {
-			return hold, errors.New("route is unavailable for this upstream")
+		if q.PlanaOpus && cost.OpusEligible {
+			if opusMode(k) == "percent" || opusRemaining(k) < 1 {
+				return hold, errors.New("Opus quota unavailable for key")
+			}
+			hold.Opus = 1
+			paid = cost.FormulaExtras
+			if paid == 0 {
+				return hold, nil
+			}
+		} else {
+			paid = cost.FormulaAnlas
+			if paid <= 0 {
+				return hold, errors.New("route is unavailable for this upstream")
+			}
 		}
 		hold.Fixed = min(paid, fixedRemaining(k))
 		paid -= hold.Fixed

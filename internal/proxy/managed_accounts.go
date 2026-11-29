@@ -233,11 +233,13 @@ func keyOpusAccountID(k clientKey, accounts []upstreamAccount) string {
 }
 
 type allocationStats struct {
-	RemainingFixed     int64
-	RemainingPurchased int64
-	LimitTotal         int64
-	UnlimitedFixed     int
-	UnlimitedPurchased int
+	RemainingFixed      int64
+	RemainingPurchased  int64
+	LimitTotal          int64
+	UnlimitedFixed      int
+	UnlimitedPurchased  int
+	RemainingOpusImages int64
+	UnlimitedOpus       int
 }
 
 func accountAllocationStats(keys []clientKey, accountID string) allocationStats {
@@ -258,6 +260,13 @@ func accountAllocationStats(keys []clientKey, accountID string) allocationStats 
 				stats.UnlimitedPurchased++
 			} else if key.PurchasedLimit >= 0 {
 				stats.LimitTotal += key.PurchasedLimit
+			}
+		}
+		if key.AllowOpus && key.OpusLimitMode != "percent" {
+			if key.OpusLimit == -1 {
+				stats.UnlimitedOpus++
+			} else if rem := opusRemaining(key); rem >= 0 {
+				stats.RemainingOpusImages += rem
 			}
 		}
 	}

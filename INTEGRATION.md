@@ -122,16 +122,16 @@ with open("request.json", "rb") as source:
 
 ## 4. 读取当前 key 的额度
 
-原项目若调用官方 `/user/subscription`，可继续调用 `$BASE/user/subscription`。响应保留 `active`、`isGracePeriod`、`tier` 和 `trainingStepsLeft` 这些官方风格字段，并新增 `allocated_anlas`、`proxy_allocation`（及 `X-Proxy-Allocated-Anlas` / `X-Proxy-Remaining-Anlas` 响应头）向调用方明确展示代理分配给该 key 的总配额与剩余额度。余额已按当前 key 的权限、累计上限和代理预计的官方余额裁剪：
+原项目若调用官方 `/user/subscription`，可继续调用 `$BASE/user/subscription`。响应保留 `active`、`isGracePeriod`、`tier` 和 `trainingStepsLeft` 这些官方风格字段，并新增 `allocated_anlas`、`proxy_allocation`（及 `X-Proxy-Allocated-Anlas`、`X-Proxy-Remaining-Anlas`、`X-Proxy-Opus-Allocated-Images`、`X-Proxy-Opus-Remaining-Images` 响应头）向调用方明确展示代理分配给该 key 的总配额与剩余额度。余额已按当前 key 的权限、累计上限和代理预计的官方余额裁剪：
 
 | 字段 | 接入代理后的含义 |
 | --- | --- |
 | `trainingStepsLeft.fixedTrainingStepsLeft` | 该 key 仍可使用的订阅点数 |
 | `trainingStepsLeft.purchasedTrainingSteps` | 该 key 仍可使用的付费购入点数 |
-| `allocated_anlas` / `proxy_allocation` | 该 key 在代理内的总分配额、已用、待核对、剩余及所属账号类型 |
-| `usage` | 所选账号或账号池的 Opus 配额与该 key 剩余次数共同限制后的视图；无权限或次数用尽时为 `null` |
+| `allocated_anlas` / `proxy_allocation` | 该 key 在代理内的总分配额、已用、待核对、剩余、Opus 张数及所属账号类型 |
+| `usage` | 所选账号或账号池的 Opus 配额与该 key 剩余次数共同限制后的视图（Plana 中转站同样遵循该 key 的 Opus 免费张数）；无权限或次数用尽时为 `null` |
 
-代理另提供 `GET $BASE/quota`，同样使用客户端 Bearer key。它**只读取本地账本，不请求官方**，适合接入项目展示用量和剩余权限（同样附带 `X-Proxy-Allocated-Anlas` 与 `X-Proxy-Remaining-Anlas`）。主要字段如下：
+代理另提供 `GET $BASE/quota`，同样使用客户端 Bearer key。它**只读取本地账本，不请求官方**，适合接入项目展示用量和剩余权限（同样附带 `X-Proxy-Allocated-Anlas`、`X-Proxy-Remaining-Anlas`、`X-Proxy-Opus-Allocated-Images` 与 `X-Proxy-Opus-Remaining-Images`）。主要字段如下：
 
 | 字段 | 含义 |
 | --- | --- |

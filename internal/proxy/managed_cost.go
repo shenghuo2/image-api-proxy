@@ -29,6 +29,7 @@ const maxV5UpscaleSourcePixels = 1024 * 3072
 type jobCost struct {
 	Full             int64
 	FormulaAnlas     int64
+	FormulaExtras    int64
 	Model            string
 	Extras           int64
 	OpusEligible     bool
@@ -81,14 +82,14 @@ func estimateJob(path string, body []byte, contentType string) (jobCost, error) 
 		Image      json.RawMessage `json:"image"`
 		Mask       json.RawMessage `json:"mask"`
 		Parameters struct {
-			Width                  int               `json:"width"`
-			Height                 int               `json:"height"`
-			Steps                  int               `json:"steps"`
-			Samples                int               `json:"n_samples"`
-			Image                  json.RawMessage   `json:"image"`
-			Mask                   json.RawMessage   `json:"mask"`
-			Strength               *float64          `json:"strength"`
-			InpaintImg2ImgStrength *float64          `json:"inpaintImg2ImgStrength"`
+			Width                  int             `json:"width"`
+			Height                 int             `json:"height"`
+			Steps                  int             `json:"steps"`
+			Samples                int             `json:"n_samples"`
+			Image                  json.RawMessage `json:"image"`
+			Mask                   json.RawMessage `json:"mask"`
+			Strength               *float64        `json:"strength"`
+			InpaintImg2ImgStrength *float64        `json:"inpaintImg2ImgStrength"`
 			Img2Img                *struct {
 				Strength *float64 `json:"strength"`
 			} `json:"img2img"`
@@ -170,6 +171,7 @@ func estimateJob(path string, body []byte, contentType string) (jobCost, error) 
 	return jobCost{
 		Full:             singleImageHold * int64(p.Samples),
 		FormulaAnlas:     int64(base+float64(extra)) * int64(p.Samples),
+		FormulaExtras:    int64(extra),
 		Model:            payload.Model,
 		Extras:           extraHold,
 		OpusEligible:     p.Samples == 1 && p.Steps <= 28 && p.Width*p.Height <= 1048576,

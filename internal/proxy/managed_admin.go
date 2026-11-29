@@ -355,7 +355,8 @@ func (h *ManagedHandler) serveAdminQuota(w http.ResponseWriter, r *http.Request,
 	var unknownAccounts, knownAccounts int
 	var planaCount, planaKnownCount, planaWalletKnownCount int
 	var planaPointsTotal float64
-	var planaWalletFenTotal, planaAllocatedAnlas, relayAllocatedAnlas int64
+	var planaWalletFenTotal, planaAllocatedAnlas, planaAllocatedOpusImages, relayAllocatedAnlas int64
+	var planaUnlimitedOpusKeys int
 	var opusPurchasedPercentTotal float64
 	for _, account := range accounts {
 		if account.Disabled {
@@ -364,9 +365,12 @@ func (h *ManagedHandler) serveAdminQuota(w http.ResponseWriter, r *http.Request,
 		if account.provider() == providerPlana {
 			planaCount++
 		}
-		acctFixed, acctPurchased := totalRemainingForAccount(keys, account.ID)
+		acctStats := accountAllocationStats(keys, account.ID)
+		acctFixed, acctPurchased := acctStats.RemainingFixed, acctStats.RemainingPurchased
 		if account.provider() == providerPlana {
 			planaAllocatedAnlas += acctFixed + acctPurchased
+			planaAllocatedOpusImages += acctStats.RemainingOpusImages
+			planaUnlimitedOpusKeys += acctStats.UnlimitedOpus
 		} else if account.provider() == providerNewAPI {
 			relayAllocatedAnlas += acctFixed + acctPurchased
 		}
@@ -458,9 +462,11 @@ func (h *ManagedHandler) serveAdminQuota(w http.ResponseWriter, r *http.Request,
 		"known_account_count": knownAccounts, "unknown_balance_account_count": unknownAccounts,
 		"plana_account_count": planaCount, "plana_known_account_count": planaKnownCount,
 		"plana_wallet_known_account_count": planaWalletKnownCount,
-		"plana_points_total": planaPointsTotal, "plana_wallet_fen_total": planaWalletFenTotal,
+		"plana_points_total":               planaPointsTotal, "plana_wallet_fen_total": planaWalletFenTotal,
 		"plana_wallet_yuan_total":           float64(planaWalletFenTotal) / 100.0,
 		"plana_allocated_anlas":             planaAllocatedAnlas,
+		"plana_allocated_opus_images":       planaAllocatedOpusImages,
+		"plana_unlimited_opus_keys":         planaUnlimitedOpusKeys,
 		"relay_allocated_anlas":             relayAllocatedAnlas,
 		"total_allocated_anlas":             totalAllocatedAnlas,
 		"unattributed_pool_fixed_anlas":     unattributedPoolFixed,
@@ -478,9 +484,18 @@ func (h *ManagedHandler) serveAdminQuota(w http.ResponseWriter, r *http.Request,
 		"active":                      q.Official.Active, "isGracePeriod": q.Official.Grace, "tier": q.Official.Tier,
 		"usage": projectedUsage(q, -1), "projected_opus_percent": q.projectedOpusPercent(),
 		"upstream_opus_purchased_percent": opusPurchasedPercentTotal,
-		"snapshot_age_seconds":          int64(time.Since(q.Refreshed).Seconds()),
-		"queue_length":                  h.queueLength(),
+		"snapshot_age_seconds":            int64(time.Since(q.Refreshed).Seconds()),
+		"queue_length":                    h.queueLength(),
 	})
+}
+
+func (h *ManagedHandler) keyTargetsPlanaAccount(k clientKey) bool {
+	id := keyAccountID(k)
+	if id == poolAccountID {
+		return false
+	}
+	account, ok := h.accounts.find(id)
+	return ok && account.provider() == providerPlana
 }
 
 func (h *ManagedHandler) createKey(w http.ResponseWriter, r *http.Request, input keyPolicyInput) {
@@ -502,6 +517,10 @@ func (h *ManagedHandler) createKey(w http.ResponseWriter, r *http.Request, input
 	}
 	if key.AllowOpus && !h.keyCanUseOpus(key) {
 		http.Error(w, "configure an official fallback account before enabling Opus", http.StatusBadRequest)
+		return
+	}
+	if key.AllowOpus && h.keyTargetsPlanaAccount(key) && opusMode(key) == "percent" {
+		http.Error(w, "Plana accounts only support image-count Opus limits", http.StatusBadRequest)
 		return
 	}
 	release, err := h.enter(r.Context(), "", r.Method+" "+r.URL.Path, -1)
@@ -650,6 +669,9 @@ func (h *ManagedHandler) setPolicy(w http.ResponseWriter, r *http.Request, id st
 				}
 				if keys[i].AllowOpus && !h.keyCanUseOpus(keys[i]) {
 					return nil, errors.New("configure an official fallback account before enabling Opus")
+				}
+				if keys[i].AllowOpus && h.keyTargetsPlanaAccount(keys[i]) && opusMode(keys[i]) == "percent" {
+					return nil, errors.New("Plana accounts only support image-count Opus limits")
 				}
 				if accountChanged {
 					// Release balances belonging to accounts outside the new policy.
