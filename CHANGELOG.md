@@ -1,5 +1,15 @@
 # 版本记录
 
+## v0.1.6-relay-compat-5
+
+本版将 **Plana 中转站** 的本地配额拆分为 **Opus 免费配额（张数）** 与 **对标官方点数预算**，使免费尺寸生成与官方需付费项目独立计量。
+
+- 拆分 **Plana 中转站** 的本地配额为两套独立预算：**Opus 免费配额（张数）**（`allow_opus` + `opus_limit_images`，按次数模式，符合官方免费尺寸、≤28 steps、单张时扣 1 张且基础图 0 点，未开启或用完返回 402）与 **对标官方点数预算**（仅扣减官方需付点数的附加项、大图、>28 步、多图、V5 超分与 Vibe 编码）；`New API 中转站` 保持纯公式点数计费不变。
+- 绑定 Plana 账号的密钥无需配置备用官方账号即可开启按张数 Opus 配额（不支持 `percent` 比例模式）；修改 Plana 备用官方账号不再被纯张数 Opus 权限阻断。
+- `/quota` 与 `/user/subscription` 新增 `X-Proxy-Opus-Allocated-Images`、`X-Proxy-Opus-Remaining-Images` 响应头，Plana 密钥在无官方备用账号时 `/user/subscription` 也会按剩余张数返回兼容 `usage`；管理面板概览、账号卡片及密钥弹窗同步展示 Plana 的 Opus 分配张数与对标点数分配。
+- 接入 `git-conventions` 仓库级提交规范与本地 `.githooks/` 强校验钩子。
+- 默认镜像更新为 `shenghuo2/novelai-api-proxy:v0.1.6-relay-compat-5`，支持 `linux/amd64` 和 `linux/arm64`，无新增数据库结构变更（保持结构版本 4）。**升级注意**：已绑定到 Plana 账号的既有密钥须开启“Opus 免费配额（张数）”后方可进行免费尺寸生图。
+
 ## v0.1.6-relay-compat-4
 
 本版包含管理面板 UI/UX 改版与 Plana 中转站余额同步修复。
