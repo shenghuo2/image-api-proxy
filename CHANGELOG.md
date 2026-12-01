@@ -1,5 +1,13 @@
 # 版本记录
 
+## v0.1.6-relay-compat-6
+
+本版修复 **Plana 中转站** 生图后上游点数异常变为负数以及面板不能自动刷新的问题。
+
+- 修复 Plana 中转站生图响应头中负值（或与 `/user/subscription` 冲突的）`X-Plana-Points` 覆写上游点数导致面板显示负数的问题，同时保留 `X-Plana-Balance` 钱包余额与 `X-Plana-Price` 消费单价实时同步。
+- 修复生图响应头重置 `Refreshed` 时间戳导致管理面板在 5 分钟 TTL 内不自动刷新 `/user/subscription` 的问题：改为在 2xx 生图/超分/Vibe 响应后标记 `PlanaStale`，在 10 秒防抖窗口后由页面轮询自动拉取最新 `/user/subscription` 点数，并在冷却期内保留旧快照避免误报 `account_errors`。
+- 默认镜像更新为 `shenghuo2/novelai-api-proxy:v0.1.6-relay-compat-6`，支持 `linux/amd64` 和 `linux/arm64`，无新增数据库结构变更（保持结构版本 4）。
+
 ## v0.1.6-relay-compat-5
 
 本版将 **Plana 中转站** 的本地配额拆分为 **Opus 免费配额（张数）** 与 **对标官方点数预算**，使免费尺寸生成与官方需付费项目独立计量。
