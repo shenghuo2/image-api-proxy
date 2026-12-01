@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func testEncodedPNG(t *testing.T, width, height int) []byte {
@@ -968,5 +969,124 @@ func TestPlanaOpusAndOfficialPointsSplit(t *testing.T) {
 	newAPIQuota := doManaged(t, managedRequest(t, http.MethodGet, server.URL+"/quota", newAPIKey, nil), http.StatusOK)
 	if newAPIQuota["opus_used_images"] != float64(0) || newAPIQuota["spent_anlas"] != float64(30) {
 		t.Fatalf("expected new_api key to bill 30 formula Anlas and 0 Opus, got %v", newAPIQuota)
+	}
+}
+
+func TestPlanaNegativePointsHeaderIgnoredAndAutoRefreshes(t *testing.T) {
+	var subPoints atomic.Int64
+	subPoints.Store(704)
+	var headerPoints atomic.Value
+	headerPoints.Store("-1.5")
+	planaUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/user/subscription":
+			jsonReply(w, http.StatusOK, map[string]any{
+				"tier":   3,
+				"active": true,
+				"trainingStepsLeft": map[string]any{
+					"fixedTrainingStepsLeft": subPoints.Load(),
+					"purchasedTrainingSteps": 0,
+				},
+				"isGracePeriod": false,
+			})
+		case "/ai/generate-image":
+			w.Header().Set("X-Plana-Points", headerPoints.Load().(string))
+			w.Header().Set("X-Plana-Balance", "14.77")
+			w.Header().Set("X-Plana-Price", "0.03")
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(archiveTestPNG(color.White))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer planaUpstream.Close()
+
+	h, err := NewManaged(ManagedConfig{
+		AdminKey:  testAdminKey,
+		StatePath: filepath.Join(t.TempDir(), "keys.json"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(h.BeginDrain)
+	server := httptest.NewServer(h)
+	defer server.Close()
+
+	planaID := doManaged(t, managedRequest(t, http.MethodPost, server.URL+"/admin/accounts", testAdminKey, map[string]any{
+		"name": "plana-stale", "provider": providerPlana, "origin": planaUpstream.URL,
+		"token": "pk-test-plana-stale-refresh-1234", "enabled_models": []string{"nai-diffusion-5-full"},
+	}), http.StatusCreated)["id"].(string)
+
+	key := doManaged(t, managedRequest(t, http.MethodPost, server.URL+"/admin/keys", testAdminKey, map[string]any{
+		"name": "k", "account_id": planaID,
+		"allow_fixed_anlas": true, "fixed_anlas_limit": 500,
+		"allow_opus": true, "opus_limit_images": 10,
+	}), http.StatusCreated)["key"].(string)
+
+	// Seed authoritative points (704) from /user/subscription.
+	q1 := doManaged(t, managedRequest(t, http.MethodGet, server.URL+"/admin/quota", testAdminKey, nil), http.StatusOK)
+	if q1["plana_points_total"] != float64(704) {
+		t.Fatalf("expected initial plana_points_total=704, got %v", q1)
+	}
+
+	genBody := map[string]any{
+		"model": "nai-diffusion-5-full", "action": "generate",
+		"parameters": map[string]any{"width": 832, "height": 1216, "steps": 28, "n_samples": 1},
+	}
+	resp, err := http.DefaultClient.Do(managedRequest(t, http.MethodPost, server.URL+"/ai/generate-image", key, genBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 generation, got %d", resp.StatusCode)
+	}
+
+	// Negative X-Plana-Points header must be ignored; wallet/price update and PlanaStale becomes true.
+	snap := h.quotas[planaID]
+	if snap == nil || !snap.PlanaStale {
+		t.Fatalf("expected PlanaStale=true after generation, got %+v", snap)
+	}
+	if snap.Official.Plana == nil || snap.Official.Plana.Points == nil || *snap.Official.Plana.Points != 704 || !snap.Official.Plana.PointsFromSubscription {
+		t.Fatalf("expected subscription points=704 preserved, got %+v", snap.Official.Plana)
+	}
+	q2 := doManaged(t, managedRequest(t, http.MethodGet, server.URL+"/admin/quota", testAdminKey, nil), http.StatusOK)
+	if errs, _ := q2["account_errors"].([]any); len(errs) != 0 {
+		t.Fatalf("expected no account_errors during stale backoff, got %v", q2["account_errors"])
+	}
+	if q2["plana_points_total"] != float64(704) || q2["plana_wallet_fen_total"] != float64(1477) {
+		t.Fatalf("expected points=704 and wallet=1477 after negative header, got %v", q2)
+	}
+
+	// Non-negative X-Plana-Points header (0) must also not overwrite subscription-sourced points.
+	headerPoints.Store("0")
+	resp2, err := http.DefaultClient.Do(managedRequest(t, http.MethodPost, server.URL+"/ai/generate-image", key, genBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 second generation, got %d", resp2.StatusCode)
+	}
+	if h.quotas[planaID].Official.Plana.Points == nil || *h.quotas[planaID].Official.Plana.Points != 704 {
+		t.Fatalf("expected subscription points=704 preserved after zero header, got %+v", h.quotas[planaID].Official.Plana)
+	}
+
+	// Advance Refreshed and lastQuotaAttempt past the 10s stale floor (still well under 5m quotaTTL).
+	subPoints.Store(702)
+	h.quotas[planaID].Refreshed = time.Now().Add(-15 * time.Second)
+	h.lastQuotaAttempt[planaID] = time.Now().Add(-15 * time.Second)
+
+	q3 := doManaged(t, managedRequest(t, http.MethodGet, server.URL+"/admin/quota", testAdminKey, nil), http.StatusOK)
+	if q3["plana_points_total"] != float64(702) || q3["plana_wallet_fen_total"] != float64(1477) {
+		t.Fatalf("expected auto-refresh to update points=702 and preserve wallet=1477, got %v", q3)
+	}
+	if accs, ok := q3["account_quotas"].([]any); !ok || len(accs) != 1 {
+		t.Fatalf("unexpected account_quotas: %v", q3["account_quotas"])
+	} else if accMap := accs[0].(map[string]any); accMap["plana_last_price_yuan"] != float64(0.03) {
+		t.Fatalf("expected plana_last_price_yuan=0.03 preserved, got %v", accMap["plana_last_price_yuan"])
+	}
+	if h.quotas[planaID].PlanaStale {
+		t.Fatal("expected PlanaStale=false after automatic /user/subscription refresh")
 	}
 }

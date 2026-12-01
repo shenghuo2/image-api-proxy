@@ -15,12 +15,13 @@ import (
 )
 
 type planaBalance struct {
-	Known         bool     `json:"known"`
-	Points        *float64 `json:"points,omitempty"`
-	WalletYuan    *float64 `json:"wallet_yuan,omitempty"`
-	WalletFen     *int64   `json:"wallet_fen,omitempty"`
-	LastPriceYuan *float64 `json:"last_price_yuan,omitempty"`
-	Source        string   `json:"source,omitempty"`
+	Known                  bool     `json:"known"`
+	Points                 *float64 `json:"points,omitempty"`
+	PointsFromSubscription bool     `json:"-"`
+	WalletYuan             *float64 `json:"wallet_yuan,omitempty"`
+	WalletFen              *int64   `json:"wallet_fen,omitempty"`
+	LastPriceYuan          *float64 `json:"last_price_yuan,omitempty"`
+	Source                 string   `json:"source,omitempty"`
 }
 
 func clonePlanaBalance(b *planaBalance) *planaBalance {
@@ -210,9 +211,13 @@ func parsePlanaSubscriptionBody(body []byte, headerBal *planaBalance) (upstreamQ
 	if bal == nil {
 		bal = &planaBalance{}
 	}
+	if bal.Points != nil && *bal.Points < 0 {
+		bal.Points = nil
+	}
 	if bal.Points == nil {
 		if points, ok := extractPlanaPoints(rawMap, data.Steps != nil && data.Steps.Fixed != nil && data.Steps.Purchased != nil, quota.Fixed+quota.Purchased); ok {
 			bal.Points = &points
+			bal.PointsFromSubscription = true
 		}
 	}
 	if bal.WalletYuan == nil || bal.WalletFen == nil {
@@ -339,6 +344,7 @@ func (h *ManagedHandler) publishPlanaQuota(accountID string, quota upstreamQuota
 		if quota.Plana.Points == nil && prev.Official.Plana.Points != nil {
 			v := *prev.Official.Plana.Points
 			quota.Plana.Points = &v
+			quota.Plana.PointsFromSubscription = prev.Official.Plana.PointsFromSubscription
 		}
 		if quota.Plana.WalletYuan == nil && prev.Official.Plana.WalletYuan != nil {
 			v := *prev.Official.Plana.WalletYuan
@@ -362,11 +368,18 @@ func (h *ManagedHandler) publishPlanaQuota(accountID string, quota upstreamQuota
 		Official:        quota,
 		LocalBudgetOnly: true,
 		PlanaOpus:       true,
+		PlanaStale:      false,
 		UnknownBalance:  !known,
 		Refreshed:       refreshed,
 	}
 	h.quotas[accountID] = snapshot
 	return snapshot
+}
+
+func (h *ManagedHandler) markPlanaQuotaStale(accountID string) {
+	if snapshot := h.quotas[accountID]; snapshot != nil {
+		snapshot.PlanaStale = true
+	}
 }
 
 func (h *ManagedHandler) applyPlanaResponseBalance(accountID string, headers http.Header) {
@@ -387,7 +400,9 @@ func (h *ManagedHandler) applyPlanaResponseBalance(accountID string, headers htt
 	if bal == nil {
 		bal = &planaBalance{}
 	}
-	if hb.Points != nil {
+	// Ignore negative X-Plana-Points headers (e.g. per-request deltas or sentinels)
+	// and preserve authoritative /user/subscription points so background refresh updates them.
+	if hb.Points != nil && *hb.Points >= 0 && !bal.PointsFromSubscription {
 		v := *hb.Points
 		bal.Points = &v
 	}
@@ -411,7 +426,10 @@ func (h *ManagedHandler) applyPlanaResponseBalance(accountID string, headers htt
 	snapshot.LocalBudgetOnly = true
 	snapshot.PlanaOpus = true
 	snapshot.UnknownBalance = !bal.Known
-	snapshot.Refreshed = time.Now()
+	if snapshot.Refreshed.IsZero() {
+		snapshot.Refreshed = time.Now()
+	}
+	snapshot.PlanaStale = true
 	h.quotas[accountID] = snapshot
 	h.quotaEpoch++
 }

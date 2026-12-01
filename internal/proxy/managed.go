@@ -300,6 +300,7 @@ type quotaSnapshot struct {
 	Official             upstreamQuota
 	LocalBudgetOnly      bool
 	PlanaOpus            bool
+	PlanaStale           bool
 	UnknownBalance       bool
 	Fixed                int64
 	Purchased            int64
@@ -911,6 +912,9 @@ func (h *ManagedHandler) executeJob(w http.ResponseWriter, r *http.Request, key 
 			accountID := selectedAccount.ID
 			imageProxy.ModifyResponse = func(response *http.Response) error {
 				h.applyPlanaResponseBalance(accountID, response.Header)
+				if response.StatusCode >= 200 && response.StatusCode < 300 {
+					h.markPlanaQuotaStale(accountID)
+				}
 				stripPlanaHeaders(response.Header)
 				if baseModify != nil {
 					return baseModify(response)

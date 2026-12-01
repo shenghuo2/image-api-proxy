@@ -38,6 +38,7 @@ func (h *ManagedHandler) adminQuotas(r *http.Request, accountID string, force bo
 	var refreshes []*adminQuotaRefresh
 	now := time.Now()
 	floor := min(30*time.Second, h.quotaTTL)
+	planaStaleFloor := min(10*time.Second, h.quotaTTL)
 	for _, account := range accounts {
 		if account.Disabled || accountID != "" && account.ID != accountID {
 			continue
@@ -48,8 +49,12 @@ func (h *ManagedHandler) adminQuotas(r *http.Request, accountID string, force bo
 		}
 		previous := h.quotas[account.ID]
 		ttl := h.quotaTTL
+		attemptFloor := floor
 		if force {
 			ttl = floor
+		} else if account.provider() == providerPlana && previous != nil && previous.PlanaStale {
+			ttl = planaStaleFloor
+			attemptFloor = planaStaleFloor
 		}
 		if previous != nil && now.Sub(previous.Refreshed) < ttl {
 			results[account.ID] = previous
@@ -59,7 +64,10 @@ func (h *ManagedHandler) adminQuotas(r *http.Request, accountID string, force bo
 			results[account.ID] = previous
 			continue
 		}
-		if now.Sub(h.lastQuotaAttempt[account.ID]) < floor {
+		if now.Sub(h.lastQuotaAttempt[account.ID]) < attemptFloor {
+			if account.provider() == providerPlana && previous != nil {
+				results[account.ID] = previous
+			}
 			continue
 		}
 		token, tokenErr := h.vault.open(account.TokenCiphertext)
