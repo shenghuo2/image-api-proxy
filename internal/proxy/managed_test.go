@@ -1029,3 +1029,39 @@ func TestProjectedOpusPercentRequiresEligibleSubscription(t *testing.T) {
 		t.Fatalf("grace-period Tier 3 lost Opus balance: %v", got)
 	}
 }
+
+func TestParseUpstreamUsageBoundaries(t *testing.T) {
+	cases := []struct {
+		name    string
+		raw     string
+		wantOK  bool
+		wantPct float64
+		wantNeg bool
+	}{
+		{name: "over-100 clamped", raw: `{"percent":100.4,"isNegative":false}`, wantOK: true, wantPct: 100, wantNeg: false},
+		{name: "negative with flag clamped", raw: `{"percent":-2.5,"isNegative":true}`, wantOK: true, wantPct: 0, wantNeg: true},
+		{name: "negative without flag sets negative", raw: `{"percent":-1.0,"isNegative":false}`, wantOK: true, wantPct: 0, wantNeg: true},
+		{name: "out-of-range ignored", raw: `{"percent":999,"isNegative":false}`, wantOK: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var quota upstreamQuota
+			parseUpstreamUsage(json.RawMessage(tc.raw), &quota)
+			if quota.OpusKnown != tc.wantOK || quota.OpusPercent != tc.wantPct || quota.OpusNegative != tc.wantNeg {
+				t.Fatalf("got known=%t pct=%v neg=%t; want known=%t pct=%v neg=%t",
+					quota.OpusKnown, quota.OpusPercent, quota.OpusNegative, tc.wantOK, tc.wantPct, tc.wantNeg)
+			}
+		})
+	}
+}
+
+func TestUpscaledEnhanceExcludesOpusEligibility(t *testing.T) {
+	body := `{"model":"nai-diffusion-5-full","action":"generate","parameters":{"width":512,"height":512,"steps":12,"n_samples":1,"upscaled_enhance":true,"image":"img","strength":0.5}}`
+	cost, err := estimateJob("/ai/generate-image", []byte(body), "application/json")
+	if err != nil {
+		t.Fatalf("estimateJob failed: %v", err)
+	}
+	if cost.OpusEligible || !cost.RequiresOfficial {
+		t.Fatalf("expected OpusEligible=false and RequiresOfficial=true for upscaled_enhance, got %+v", cost)
+	}
+}

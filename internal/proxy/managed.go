@@ -663,10 +663,19 @@ func parseUpstreamUsage(raw json.RawMessage, quota *upstreamQuota) {
 	if json.Unmarshal(raw, &usage) != nil {
 		return
 	}
-	if usage.Percent != nil && !math.IsNaN(*usage.Percent) && !math.IsInf(*usage.Percent, 0) && *usage.Percent >= 0 && *usage.Percent <= 100 {
-		quota.OpusPercent = *usage.Percent
+	if usage.Percent != nil && !math.IsNaN(*usage.Percent) && !math.IsInf(*usage.Percent, 0) && *usage.Percent >= -100 && *usage.Percent <= 200 {
+		pct := *usage.Percent
+		neg := usage.Negative
+		if pct < 0 {
+			pct = 0
+			neg = true
+		}
+		if pct > 100 {
+			pct = 100
+		}
+		quota.OpusPercent = pct
 		quota.OpusKnown = true
-		quota.OpusNegative = usage.Negative
+		quota.OpusNegative = neg
 		if usage.NextPercent != nil && !math.IsNaN(*usage.NextPercent) && !math.IsInf(*usage.NextPercent, 0) && *usage.NextPercent > 0 && *usage.NextPercent <= 7*24*3600 {
 			quota.NextPercentSeconds = int64(math.Ceil(*usage.NextPercent))
 		}

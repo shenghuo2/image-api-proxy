@@ -174,7 +174,7 @@ func estimateJob(path string, body []byte, contentType string) (jobCost, error) 
 		FormulaExtras:    int64(extra),
 		Model:            payload.Model,
 		Extras:           extraHold,
-		OpusEligible:     p.Samples == 1 && p.Steps <= 28 && p.Width*p.Height <= 1048576,
+		OpusEligible:     !p.UpscaledEnhance && p.Samples == 1 && p.Steps <= 28 && p.Width*p.Height <= 1048576,
 		V5:               v5,
 		MultiImage:       p.Samples > 1,
 		Samples:          p.Samples,

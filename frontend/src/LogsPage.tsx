@@ -257,7 +257,14 @@ export function LogsPage({ params, updateParams, adminKey, keys, accounts, onAut
                 </td>
                 <td>
                   <span className={entry.billing_state === 'pending' ? 'pending-text' : undefined}>{billingNames[entry.billing_state] || entry.billing_state}</span>
-                  <small>预留 {entry.reserved_anlas} 点 · {(entry.duration_ms / 1000).toFixed(2)} 秒</small>
+                  <small>
+                    {entry.reserved_anlas > 0 && entry.reserved_opus > 0
+                      ? `预留 ${entry.reserved_anlas} 点 + ${entry.reserved_opus} 次 Opus`
+                      : entry.reserved_opus > 0
+                        ? `预留 ${entry.reserved_opus} 次 Opus`
+                        : `预留 ${entry.reserved_anlas} 点`}
+                    {' · '}{(entry.duration_ms / 1000).toFixed(2)} 秒
+                  </small>
                 </td>
                 <td className="actions-col"><button type="button" className="text-link" aria-label={`查看 ${entry.key_name} 的请求详情`} onClick={() => setSelected(entry)}><Eye size={15} />查看</button></td>
               </tr>
