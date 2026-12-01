@@ -1,5 +1,15 @@
 # 版本记录
 
+## v0.1.6-relay-compat-test-1
+
+本版为测试发布版本，新增 **Plana / New API 中转站多并发调度** 与逐密钥并发上限控制，并补齐队列调度、日志展示与计费边界修复。
+
+- **中转站账号与密钥多并发调度**：新增账号级 `max_concurrency`（Plana 默认 `4`、New API 默认 `1`，可在 `1–64` 间配置；NovelAI 官方账号与回退官方备用请求固定 `1`）及逐密钥 `concurrency_limit`（`-1` 不限或 `1–64`）；`/admin/queue` 新增 `max_concurrency`、`active_list` 与 `account_id`/`account_name` 并兼容保留 `active` 字段，管理面板支持配置并发并在密钥与队列页展示多活跃并发状态。
+- **并发调度与边界加固**：动态读取等待中请求的最新密钥并发上限，取消排队中的全局屏障时立即唤醒后续就绪请求，解除 `/admin/quota` 与 `/user/subscription` 对生成队列的不必要阻塞，`finishLog()` 先于槽位释放提交日志，并修复图片归档目录测试中的并发读写竞态。
+- **前端校验与日志展示**：密钥表单拦截并发数 `0` 并提示有效范围；请求日志列表页直接显示 `+ X 次 Opus` 预留数量。
+- **官方额度与 Enhance Max 边界修复**：`parseUpstreamUsage` 兼容官方偶发 `>100`（如 `100.4`）和负值百分比的边界钳位，避免误丢弃导致 402；`upscaled_enhance: true`（Enhance Max）不再计入 `OpusEligible` 免费配额。
+- 默认测试版镜像为 `shenghuo2/novelai-api-proxy:v0.1.6-relay-compat-test-1`，支持 `linux/amd64` 和 `linux/arm64`，无新增数据库结构变更（保持结构版本 4）。
+
 ## v0.1.6-relay-compat-6
 
 本版修复 **Plana 中转站** 生图后上游点数异常变为负数以及面板不能自动刷新的问题。

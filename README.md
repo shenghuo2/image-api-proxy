@@ -33,7 +33,7 @@
 
 ### Docker / VPS（推荐）
 
-本分支版本为 **v0.1.6-relay-compat-6**，镜像标签为 `shenghuo2/novelai-api-proxy:v0.1.6-relay-compat-6`。修复了 **Plana 中转站** 生图响应头导致上游点数变负及 5 分钟缓存内不自动刷新的问题，并沿用 Opus 免费张数与对标官方点数拆分计费。升级前请阅读 [版本记录](CHANGELOG.md#v016-relay-compat-6)。
+本分支当前测试版为 **v0.1.6-relay-compat-test-1**，镜像标签为 `shenghuo2/novelai-api-proxy:v0.1.6-relay-compat-test-1`。新增 Plana / New API 中转站多并发调度与逐密钥并发上限控制，并包含请求日志 Opus 展示与边界计费修复。升级前请阅读 [版本记录](CHANGELOG.md#v016-relay-compat-test-1)。
 
 按 [Docker 部署教程](docs/USAGE.md) 安装并启动。教程包含 Docker Compose、单容器、持久化存储、HTTPS 反向代理及升级说明。
 
