@@ -43,6 +43,7 @@ type clientKey struct {
 	SuccessfulImages       int64                 `json:"successful_images,omitempty"`
 	FormulaAnlas           int64                 `json:"formula_anlas,omitempty"`
 	QueueLimit             *int                  `json:"queue_limit,omitempty"`
+	ConcurrencyLimit       *int                  `json:"concurrency_limit,omitempty"`
 	Revoked                bool                  `json:"revoked"`
 	Allocated              int64                 `json:"allocated,omitempty"`
 	Spent                  int64                 `json:"spent,omitempty"`
@@ -171,6 +172,17 @@ func (s *keyStore) opusSnapshot() map[string]opusAccountState {
 	return next
 }
 
+func (s *keyStore) concurrencyLimitByID(id string) (int, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, key := range s.keys {
+		if key.ID == id {
+			return keyConcurrencyLimit(key), true
+		}
+	}
+	return -1, false
+}
+
 func (s *keyStore) find(raw string) (clientKey, bool) {
 	hash := sha256.Sum256([]byte(raw))
 	s.mu.Lock()
@@ -290,6 +302,13 @@ func keyQueueLimit(k clientKey) int {
 		return -1
 	}
 	return *k.QueueLimit
+}
+
+func keyConcurrencyLimit(k clientKey) int {
+	if k.ConcurrencyLimit == nil {
+		return -1
+	}
+	return *k.ConcurrencyLimit
 }
 
 func displayRemaining(value int64) int64 {

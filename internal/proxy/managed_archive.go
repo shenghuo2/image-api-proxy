@@ -34,13 +34,26 @@ type archiveWork struct {
 }
 
 type archiveManager struct {
-	db   *stateDB
-	dir  string
-	wake chan struct{}
-	mu   sync.Mutex
+	db    *stateDB
+	dirMu sync.RWMutex
+	dir   string
+	wake  chan struct{}
+	mu    sync.Mutex
 
 	summaryMu sync.Mutex
 	summary   *archiveSummary
+}
+
+func (a *archiveManager) archiveDir() string {
+	a.dirMu.RLock()
+	defer a.dirMu.RUnlock()
+	return a.dir
+}
+
+func (a *archiveManager) setDir(dir string) {
+	a.dirMu.Lock()
+	defer a.dirMu.Unlock()
+	a.dir = dir
 }
 
 func newArchiveManager(db *stateDB, statePath string, settings *settingsStore) (*archiveManager, error) {
@@ -109,10 +122,13 @@ func (a *archiveManager) run(settings *settingsStore) {
 	}
 }
 
-func (a *archiveManager) path(id, suffix string) string { return filepath.Join(a.dir, id+suffix) }
+func (a *archiveManager) path(id, suffix string) string {
+	return filepath.Join(a.archiveDir(), id+suffix)
+}
 
 func (a *archiveManager) cleanupTemps(olderThan time.Duration) error {
-	entries, err := os.ReadDir(a.dir)
+	dir := a.archiveDir()
+	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return err
 	}
@@ -123,7 +139,7 @@ func (a *archiveManager) cleanupTemps(olderThan time.Duration) error {
 				return err
 			}
 			if olderThan == 0 || time.Since(info.ModTime()) > olderThan {
-				_ = os.Remove(filepath.Join(a.dir, e.Name()))
+				_ = os.Remove(filepath.Join(dir, e.Name()))
 			}
 		}
 	}
@@ -168,14 +184,15 @@ func (a *archiveManager) cleanupOrphans() error {
 		return err
 	}
 	_ = work.Close()
-	entries, err := os.ReadDir(a.dir)
+	dir := a.archiveDir()
+	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return err
 	}
 	for _, e := range entries {
 		name := e.Name()
 		if !used[name] && (strings.HasSuffix(name, ".capture") || strings.HasSuffix(name, ".png") || strings.HasSuffix(name, ".jpg")) {
-			_ = os.Remove(filepath.Join(a.dir, name))
+			_ = os.Remove(filepath.Join(dir, name))
 		}
 	}
 	return nil
@@ -203,7 +220,7 @@ func (a *archiveManager) queue(work archiveWork, staged string) error {
 	if err := os.Rename(staged, a.path(work.ID, ".capture")); err != nil {
 		return err
 	}
-	if dir, err := os.Open(a.dir); err == nil {
+	if dir, err := os.Open(a.archiveDir()); err == nil {
 		_ = dir.Sync()
 		_ = dir.Close()
 	}
@@ -274,7 +291,7 @@ func (w *archiveWriter) Write(p []byte) (int, error) {
 func (w *archiveWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 func (a *archiveManager) capture(w http.ResponseWriter) (*archiveWriter, error) {
-	f, err := os.CreateTemp(a.dir, ".archive-*")
+	f, err := os.CreateTemp(a.archiveDir(), ".archive-*")
 	if err != nil {
 		return nil, err
 	}

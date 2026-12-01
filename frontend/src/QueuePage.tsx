@@ -60,6 +60,8 @@ export function QueuePage({ adminKey, keys, onAuthFailure }: { adminKey: string;
     }
     return [...counts].sort((a, b) => b[1].count - a[1].count)
   }, [state])
+  const activeList = state?.active_list ?? (state?.active ? [state.active] : [])
+  const maxConcurrency = state?.max_concurrency ?? 1
   const waiting = state?.waiting ?? []
   const capacity = state?.capacity ?? 64
 
@@ -72,21 +74,23 @@ export function QueuePage({ adminKey, keys, onAuthFailure }: { adminKey: string;
     <div className="page-intro"><div><span className="eyebrow">REQUEST QUEUE</span><h1>任务队列</h1><p>{updatedAt ? `更新于 ${updatedAt.toLocaleTimeString('zh-CN')}` : error ? '队列暂不可用' : '读取中'}</p></div><Button label="刷新队列" variant="secondary" icon={<RefreshCw size={16} />} isLoading={refreshing} onClick={() => void refresh()} /></div>
     <DataState label="队列" state={{ ready: state !== null, loading: refreshing, error }} onRetry={() => void refresh()}>
       <div className="metric-grid three">
-        <div className="metric"><div className="metric-top"><span className="metric-icon green"><Workflow size={18} /></span><span className="metric-label">正在执行</span></div><strong>{state?.active ? '1' : '0'} <span className="queue-metric-suffix">/ 1</span></strong><span className="metric-detail">{state?.active ? state.active.key_name : '当前空闲'}</span></div>
+        <div className="metric"><div className="metric-top"><span className="metric-icon green"><Workflow size={18} /></span><span className="metric-label">正在执行</span></div><strong>{number.format(activeList.length)} <span className="queue-metric-suffix">/ {number.format(maxConcurrency)}</span></strong><span className="metric-detail">{activeList.length === 0 ? '当前空闲' : activeList.length === 1 ? activeList[0].key_name : `${number.format(activeList.length)} 个并发请求执行中`}</span></div>
         <div className="metric"><div className="metric-top"><span className="metric-icon blue"><ListOrdered size={18} /></span><span className="metric-label">等待中</span></div><strong>{number.format(waiting.length)} <span className="queue-metric-suffix">/ {number.format(capacity)}</span></strong><span className="metric-detail">全局等待位置</span></div>
         <div className="metric"><div className="metric-top"><span className="metric-icon orange"><KeyRound size={18} /></span><span className="metric-label">排队密钥</span></div><strong>{number.format(occupancy.filter(([id]) => id !== '').length)}</strong><span className="metric-detail">当前占用等待位置</span></div>
       </div>
 
       <section className="page-section">
         <div className="section-heading"><div><span className="eyebrow">ACTIVE REQUEST</span><h2>正在执行</h2></div></div>
-        {state?.active ? (
+        {activeList.length ? (
           <div className="surface-card queue-active-card">
-            <div className="queue-active">
-              <span className="queue-live"><span className="status-dot pulse" /> 执行中</span>
-              {keyMeta(state.active)}
-              <span className="queue-route" title={state.active.route}>{routeName(state.active.route)}<small>{state.active.id ? `可恢复任务 ${state.active.id}` : state.active.route}</small></span>
-              <span className="queue-time"><Clock3 size={15} /> {elapsed(state.active.started_at)}</span>
-            </div>
+            {activeList.map((item, index) => (
+              <div className="queue-active" key={`${item.key_id || 'admin'}-${item.started_at || item.queued_at}-${index}`}>
+                <span className="queue-live"><span className="status-dot pulse" /> 执行中</span>
+                {keyMeta(item)}
+                <span className="queue-route" title={item.route}>{routeName(item.route)}<small>{item.account_name ? `${item.account_name} · ` : ''}{item.id ? `可恢复任务 ${item.id}` : item.route}</small></span>
+                <span className="queue-time"><Clock3 size={15} /> {elapsed(item.started_at)}</span>
+              </div>
+            ))}
           </div>
         ) : <div className="surface-card queue-empty">暂无正在执行的请求</div>}
       </section>

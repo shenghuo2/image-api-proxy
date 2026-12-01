@@ -50,10 +50,11 @@ type ManagedHandler struct {
 	trustedProxies     []*net.IPNet
 	jobStaging         chan struct{}
 	queueMu            sync.Mutex
+	quotaMu            sync.Mutex
 	queueSize          int
 	draining           bool
 	waiting            []*ticket
-	active             *ticket
+	active             []*ticket
 	client             *http.Client
 	transport          http.RoundTripper
 	imageURL           *url.URL
@@ -156,7 +157,7 @@ func NewManaged(cfg ManagedConfig) (*ManagedHandler, error) {
 		t := http.DefaultTransport.(*http.Transport).Clone()
 		t.ResponseHeaderTimeout = 6 * time.Minute
 		t.DisableCompression = true
-		t.MaxIdleConnsPerHost = 1
+		t.MaxIdleConnsPerHost = 32
 		transport = t
 	}
 	h := &ManagedHandler{
@@ -311,6 +312,19 @@ type quotaSnapshot struct {
 	Refreshed            time.Time
 }
 
+func cloneQuotaSnapshot(q *quotaSnapshot) *quotaSnapshot {
+	if q == nil {
+		return nil
+	}
+	cloned := *q
+	cloned.Official.Plana = clonePlanaBalance(q.Official.Plana)
+	if q.OpusProjected != nil {
+		v := *q.OpusProjected
+		cloned.OpusProjected = &v
+	}
+	return &cloned
+}
+
 func (q *quotaSnapshot) projectedOpusPercent() float64 {
 	if q.Official.Tier != 3 || (!q.Official.Active && !q.Official.Grace) {
 		return 0
@@ -321,7 +335,6 @@ func (q *quotaSnapshot) projectedOpusPercent() float64 {
 	return math.Max(0, q.Official.OpusPercent-float64(q.OpusJobsSinceRefresh)*100/opusFullImages)
 }
 
-// currentQuota is called only while the FIFO worker owns the request.
 func (h *ManagedHandler) currentQuota(ctx context.Context, accountID string, force bool) (*quotaSnapshot, error) {
 	account, ok := h.accounts.find(accountID)
 	if !ok || account.Disabled {
@@ -338,42 +351,66 @@ func (h *ManagedHandler) currentQuota(ctx context.Context, accountID string, for
 	now := time.Now()
 	refreshFloor := min(30*time.Second, h.quotaTTL)
 	if account.provider() == providerPlana {
-		if q := h.quotas[accountID]; q != nil && now.Sub(q.Refreshed) < h.quotaTTL && !force {
-			return q, nil
+		h.quotaMu.Lock()
+		cached := h.quotas[accountID]
+		attempt := h.lastQuotaAttempt[accountID]
+		if cached != nil && now.Sub(cached.Refreshed) < h.quotaTTL && !force {
+			res := cloneQuotaSnapshot(cached)
+			h.quotaMu.Unlock()
+			return res, nil
 		}
-		if q := h.quotas[accountID]; force && q != nil && now.Sub(q.Refreshed) < refreshFloor {
-			return q, nil
+		if force && cached != nil && now.Sub(cached.Refreshed) < refreshFloor {
+			res := cloneQuotaSnapshot(cached)
+			h.quotaMu.Unlock()
+			return res, nil
 		}
-		planaFallback := func() *quotaSnapshot {
+		planaFallbackLocked := func() *quotaSnapshot {
 			if q := h.quotas[accountID]; q != nil {
-				return q
+				return cloneQuotaSnapshot(q)
 			}
 			return &quotaSnapshot{LocalBudgetOnly: true, PlanaOpus: true, UnknownBalance: true,
 				Official: upstreamQuota{Active: true, Tier: 3}, Refreshed: now}
 		}
 		_, adminFetching := h.adminQuotaFetching.Load(accountID)
-		if attempt := h.lastQuotaAttempt[accountID]; !attempt.IsZero() && now.Sub(attempt) < refreshFloor && !adminFetching {
-			return planaFallback(), nil
+		if !attempt.IsZero() && now.Sub(attempt) < refreshFloor && !adminFetching {
+			res := planaFallbackLocked()
+			h.quotaMu.Unlock()
+			return res, nil
 		}
 		h.lastQuotaAttempt[accountID] = now
+		h.quotaMu.Unlock()
+
 		quota, err := h.fetchPlanaQuota(ctx, account.Origin, token)
 		if err != nil {
 			slog.Warn("plana upstream quota refresh failed", "account_id", accountID, "error", err)
-			return planaFallback(), nil
+			h.quotaMu.Lock()
+			res := planaFallbackLocked()
+			h.quotaMu.Unlock()
+			return res, nil
 		}
 		return h.publishPlanaQuota(accountID, quota, time.Now()), nil
 	}
-	if q := h.quotas[accountID]; q != nil && now.Sub(q.Refreshed) < h.quotaTTL && !force {
-		return h.predictQuota(accountID, q, now)
+
+	h.quotaMu.Lock()
+	cached := h.quotas[accountID]
+	attempt := h.lastQuotaAttempt[accountID]
+	if cached != nil && now.Sub(cached.Refreshed) < h.quotaTTL && !force {
+		h.quotaMu.Unlock()
+		return h.predictQuota(accountID, cached, now)
 	}
-	if q := h.quotas[accountID]; force && q != nil && now.Sub(q.Refreshed) < refreshFloor {
-		return q, nil
+	if force && cached != nil && now.Sub(cached.Refreshed) < refreshFloor {
+		res := cloneQuotaSnapshot(cached)
+		h.quotaMu.Unlock()
+		return res, nil
 	}
 	_, adminFetching := h.adminQuotaFetching.Load(accountID)
-	if attempt := h.lastQuotaAttempt[accountID]; !attempt.IsZero() && now.Sub(attempt) < refreshFloor && !adminFetching {
+	if !attempt.IsZero() && now.Sub(attempt) < refreshFloor && !adminFetching {
+		h.quotaMu.Unlock()
 		return nil, errors.New("quota refresh backoff")
 	}
 	h.lastQuotaAttempt[accountID] = now
+	h.quotaMu.Unlock()
+
 	quota, err := h.fetchQuota(ctx, token)
 	if err != nil {
 		slog.Warn("upstream quota refresh failed", "error", err)
@@ -382,17 +419,26 @@ func (h *ManagedHandler) currentQuota(ctx context.Context, accountID string, for
 	return h.publishQuota(accountID, token, quota, time.Now())
 }
 
-// The caller owns the FIFO when publishing or projecting cached balances.
 func (h *ManagedHandler) predictQuota(accountID string, q *quotaSnapshot, now time.Time) (*quotaSnapshot, error) {
 	state, err := h.predictOpusAccount(accountID, now)
 	if err != nil {
 		return nil, err
 	}
-	if state != nil {
-		projected := float64(state.Projected) * 100 / float64(opusFullUnits)
-		q.OpusProjected, q.OpusPredicted, q.OpusNextPercentAt = &projected, state.Predicted, state.NextPercentAt
+	h.quotaMu.Lock()
+	defer h.quotaMu.Unlock()
+	base := h.quotas[accountID]
+	if base == nil {
+		base = q
 	}
-	return q, nil
+	next := cloneQuotaSnapshot(base)
+	if state != nil && next != nil {
+		projected := float64(state.Projected) * 100 / float64(opusFullUnits)
+		next.OpusProjected, next.OpusPredicted, next.OpusNextPercentAt = &projected, state.Predicted, state.NextPercentAt
+		if h.quotas[accountID] == base {
+			h.quotas[accountID] = next
+		}
+	}
+	return cloneQuotaSnapshot(next), nil
 }
 
 func (h *ManagedHandler) publishQuota(accountID, token string, quota upstreamQuota, refreshed time.Time) (*quotaSnapshot, error) {
@@ -400,14 +446,17 @@ func (h *ManagedHandler) publishQuota(accountID, token string, quota upstreamQuo
 	if err != nil {
 		return nil, err
 	}
-	h.quotas[accountID] = &quotaSnapshot{Official: quota, Fixed: quota.Fixed, Purchased: quota.Purchased, Refreshed: refreshed}
+	next := &quotaSnapshot{Official: quota, Fixed: quota.Fixed, Purchased: quota.Purchased, Refreshed: refreshed}
 	if state != nil {
 		projected := float64(state.Projected) * 100 / float64(opusFullUnits)
-		h.quotas[accountID].OpusProjected = &projected
-		h.quotas[accountID].OpusPredicted = state.Predicted
-		h.quotas[accountID].OpusNextPercentAt = state.NextPercentAt
+		next.OpusProjected = &projected
+		next.OpusPredicted = state.Predicted
+		next.OpusNextPercentAt = state.NextPercentAt
 	}
-	return h.quotas[accountID], nil
+	h.quotaMu.Lock()
+	h.quotas[accountID] = next
+	h.quotaMu.Unlock()
+	return cloneQuotaSnapshot(next), nil
 }
 
 func (h *ManagedHandler) accountToken(accountID string) (string, error) {
@@ -690,12 +739,6 @@ func (h *ManagedHandler) proxyAllocationView(k clientKey) map[string]any {
 }
 
 func (h *ManagedHandler) serveSubscription(w http.ResponseWriter, r *http.Request, key clientKey) {
-	release, err := h.enter(r.Context(), key.ID, r.Method+" "+r.URL.Path, keyQueueLimit(key))
-	if err != nil {
-		h.queueError(w, err)
-		return
-	}
-	defer release()
 	raw, _ := bearerToken(r)
 	current, ok := h.store.find(raw)
 	if !ok || current.ID != key.ID {
@@ -764,36 +807,82 @@ func (h *ManagedHandler) queueError(w http.ResponseWriter, err error) {
 	http.Error(w, err.Error(), http.StatusTooManyRequests)
 }
 
+func accountIDs(accounts []upstreamAccount) []string {
+	ids := make([]string, 0, len(accounts))
+	for _, account := range accounts {
+		ids = append(ids, account.ID)
+	}
+	return ids
+}
+
+func orderAccountsFirst(accounts []upstreamAccount, firstID string) []upstreamAccount {
+	if firstID == "" || len(accounts) <= 1 || accounts[0].ID == firstID {
+		return accounts
+	}
+	for i := 1; i < len(accounts); i++ {
+		if accounts[i].ID == firstID {
+			ordered := make([]upstreamAccount, 0, len(accounts))
+			ordered = append(ordered, accounts[i])
+			ordered = append(ordered, accounts[:i]...)
+			ordered = append(ordered, accounts[i+1:]...)
+			return ordered
+		}
+	}
+	return accounts
+}
+
 func (h *ManagedHandler) serveJob(w http.ResponseWriter, r *http.Request, key clientKey, selected *route) {
 	w, r, finishLog := h.traceRequest(w, r, key)
+	logged := false
+	logOnce := func() {
+		if !logged {
+			logged = true
+			finishLog()
+		}
+	}
+	defer logOnce()
 	if r.ContentLength > maxBodyBytes {
-		defer finishLog()
 		http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
 		return
 	}
-	release, err := h.enter(r.Context(), key.ID, r.Method+" "+r.URL.Path, keyQueueLimit(key))
+	current, currentKey, body, cost, accounts, ok := h.prepareJob(w, r, key, selected)
+	if !ok {
+		return
+	}
+	activeTicket, release, err := h.enterJob(r.Context(), current.ID, r.Method+" "+r.URL.Path, keyQueueLimit(current), keyConcurrencyLimit(current), accountIDs(accounts))
 	if err != nil {
-		defer finishLog()
 		h.queueError(w, err)
 		return
 	}
-	defer release()
-	defer finishLog()
-	h.executeJob(w, r, key, selected)
+	// Commit log entry before releasing the concurrency slot so barrier waiters observe both log and settlement.
+	defer func() {
+		logOnce()
+		release()
+	}()
+	h.executePreparedJob(w, r, currentKey, selected, body, cost, activeTicket)
 }
 
 func (h *ManagedHandler) executeJob(w http.ResponseWriter, r *http.Request, key clientKey, selected *route) {
+	h.executeJobWithTicket(w, r, key, selected, nil)
+}
+
+func (h *ManagedHandler) executeJobWithTicket(w http.ResponseWriter, r *http.Request, key clientKey, selected *route, activeTicket *ticket) {
 	w, r, finishLog := h.traceRequest(w, r, key)
 	defer finishLog()
-	trace := traceFor(r)
-	if trace != nil {
-		trace.entry.QueueMS = max(0, time.Since(trace.entry.CreatedAt).Milliseconds())
+	_, currentKey, body, cost, _, ok := h.prepareJob(w, r, key, selected)
+	if !ok {
+		return
 	}
+	h.executePreparedJob(w, r, currentKey, selected, body, cost, activeTicket)
+}
+
+func (h *ManagedHandler) prepareJob(w http.ResponseWriter, r *http.Request, key clientKey, selected *route) (clientKey, clientKey, []byte, jobCost, []upstreamAccount, bool) {
+	trace := traceFor(r)
 	raw, _ := bearerToken(r)
 	currentKey, ok := h.store.find(raw)
 	if !ok || currentKey.ID != key.ID {
 		http.Error(w, "key unavailable", http.StatusUnauthorized)
-		return
+		return clientKey{}, clientKey{}, nil, jobCost{}, nil, false
 	}
 	controller := http.NewResponseController(w)
 	_ = controller.SetReadDeadline(time.Now().Add(5 * time.Minute))
@@ -801,24 +890,24 @@ func (h *ManagedHandler) executeJob(w http.ResponseWriter, r *http.Request, key 
 	_ = controller.SetReadDeadline(time.Time{})
 	if err != nil {
 		http.Error(w, "invalid request body", http.StatusBadRequest)
-		return
+		return clientKey{}, clientKey{}, nil, jobCost{}, nil, false
 	}
 	if len(body) > int(maxBodyBytes) {
 		http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
-		return
+		return clientKey{}, clientKey{}, nil, jobCost{}, nil, false
 	}
 	trace.metadata(body, r.Header.Get("Content-Type"))
 	cost, err := estimateJob(selected.path, body, r.Header.Get("Content-Type"))
 	if err != nil {
 		http.Error(w, "unsupported request parameters: "+err.Error(), http.StatusBadRequest)
-		return
+		return clientKey{}, clientKey{}, nil, jobCost{}, nil, false
 	}
 	if trace != nil {
 		trace.entry.FormulaAnlas = cost.FormulaAnlas
 	}
 	if cost.MultiImage && !h.settings.snapshot().AllowMultiImage {
 		http.Error(w, "multi-image disabled in settings", http.StatusPaymentRequired)
-		return
+		return clientKey{}, clientKey{}, nil, jobCost{}, nil, false
 	}
 	var current clientKey
 	found := false
@@ -830,24 +919,49 @@ func (h *ManagedHandler) executeJob(w http.ResponseWriter, r *http.Request, key 
 	}
 	if !found || (cost.MultiImage && !current.AllowMultiImage) {
 		http.Error(w, "multi-image unavailable for key", http.StatusPaymentRequired)
-		return
+		return clientKey{}, clientKey{}, nil, jobCost{}, nil, false
 	}
 	accounts := h.accountCandidatesForJob(current, selected.path, cost)
 	if len(accounts) == 0 {
 		http.Error(w, "no enabled upstream account supports this route and model", http.StatusServiceUnavailable)
+		return clientKey{}, clientKey{}, nil, jobCost{}, nil, false
+	}
+	return current, currentKey, body, cost, accounts, true
+}
+
+func (h *ManagedHandler) executePreparedJob(w http.ResponseWriter, r *http.Request, currentKey clientKey, selected *route, body []byte, cost jobCost, activeTicket *ticket) {
+	key := currentKey
+	trace := traceFor(r)
+	if trace != nil {
+		trace.entry.QueueMS = max(0, time.Since(trace.entry.CreatedAt).Milliseconds())
+	}
+	var current clientKey
+	found := false
+	for _, candidate := range h.store.snapshot() {
+		if candidate.ID == currentKey.ID && candidate.Hash == currentKey.Hash && !candidate.Revoked {
+			current, found = candidate, true
+			break
+		}
+	}
+	if !found || (cost.MultiImage && (!h.settings.snapshot().AllowMultiImage || !current.AllowMultiImage)) {
+		http.Error(w, "multi-image unavailable for key", http.StatusPaymentRequired)
 		return
 	}
-	start := 0
-	if keyAccountID(current) == poolAccountID {
-		start = h.poolCursor % len(accounts)
+	accounts := orderAccountsFirst(h.accountCandidatesForJob(current, selected.path, cost), h.ticketAccountID(activeTicket))
+	if len(accounts) == 0 {
+		http.Error(w, "no enabled upstream account supports this route and model", http.StatusServiceUnavailable)
+		return
 	}
 	var q *quotaSnapshot
 	var hold reservation
 	var selectedAccount upstreamAccount
 	var quotaErr, reservationErr error
-	for offset := range accounts {
-		index := (start + offset) % len(accounts)
-		account := accounts[index]
+	for _, account := range accounts {
+		if activeTicket != nil && account.ID != h.ticketAccountID(activeTicket) {
+			if !h.trySwitchAccount(activeTicket, account.ID) {
+				continue
+			}
+		}
 		candidate, err := h.currentQuota(r.Context(), account.ID, false)
 		if err != nil {
 			quotaErr = err
@@ -878,9 +992,6 @@ func (h *ManagedHandler) executeJob(w http.ResponseWriter, r *http.Request, key 
 			}
 		}
 		selectedAccount, q, hold = account, candidate, candidateHold
-		if keyAccountID(current) == poolAccountID {
-			h.poolCursor = (index + 1) % len(accounts)
-		}
 		break
 	}
 	if q == nil {
@@ -973,18 +1084,25 @@ func (h *ManagedHandler) executeJob(w http.ResponseWriter, r *http.Request, key 
 		http.Error(w, err.Error(), http.StatusPaymentRequired)
 		return
 	}
+	h.quotaMu.Lock()
 	h.quotaEpoch++ // An admin refresh started before this reservation is now stale.
-	if !q.LocalBudgetOnly && !q.UnknownBalance {
-		q.Fixed -= hold.Fixed
-		q.Purchased -= hold.Purchased
+	if cached := h.quotas[selectedAccount.ID]; cached != nil {
+		updated := cloneQuotaSnapshot(cached)
+		if !updated.LocalBudgetOnly && !updated.UnknownBalance {
+			updated.Fixed -= hold.Fixed
+			updated.Purchased -= hold.Purchased
+		}
+		if projectedOpus != nil {
+			v := *projectedOpus
+			updated.OpusProjected = &v
+		} else if cost.V5 {
+			updated.OpusJobsSinceRefresh += hold.Opus
+		}
+		h.quotas[selectedAccount.ID] = updated
 	}
+	h.quotaMu.Unlock()
 	if trace != nil {
 		trace.entry.BillingState = "pending"
-	}
-	if projectedOpus != nil {
-		q.OpusProjected = projectedOpus
-	} else if cost.V5 {
-		q.OpusJobsSinceRefresh += hold.Opus
 	}
 	upstreamRequest := r.Clone(r.Context())
 	upstreamRequest.Header = r.Header.Clone()
@@ -1084,15 +1202,22 @@ func (h *ManagedHandler) executeJob(w http.ResponseWriter, r *http.Request, key 
 		return keys, nil
 	})
 	if err == nil && refund {
-		if !q.LocalBudgetOnly && !q.UnknownBalance {
-			q.Fixed += hold.Fixed
-			q.Purchased += hold.Purchased
+		h.quotaMu.Lock()
+		if cached := h.quotas[selectedAccount.ID]; cached != nil {
+			updated := cloneQuotaSnapshot(cached)
+			if !updated.LocalBudgetOnly && !updated.UnknownBalance {
+				updated.Fixed += hold.Fixed
+				updated.Purchased += hold.Purchased
+			}
+			if projectedOpus != nil {
+				v := *projectedOpus
+				updated.OpusProjected = &v
+			} else if cost.V5 {
+				updated.OpusJobsSinceRefresh -= hold.Opus
+			}
+			h.quotas[selectedAccount.ID] = updated
 		}
-		if projectedOpus != nil {
-			q.OpusProjected = projectedOpus
-		} else if cost.V5 {
-			q.OpusJobsSinceRefresh -= hold.Opus
-		}
+		h.quotaMu.Unlock()
 	}
 	if err != nil {
 		slog.Error("generation accounting unavailable", "key_id", key.ID, "route", selected.path, "error", err)

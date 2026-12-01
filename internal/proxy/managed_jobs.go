@@ -304,7 +304,8 @@ func (h *ManagedHandler) restoreJobs() error {
 		return err
 	}
 	for _, job := range h.jobs.waiting() {
-		t := h.durableTicket(job)
+		candidates, concurrency := h.durableJobCandidates(job)
+		t := h.durableTicket(job, candidates, concurrency)
 		if err := h.enqueue(t, -1, nil); err != nil {
 			return err
 		}
@@ -313,9 +314,46 @@ func (h *ManagedHandler) restoreJobs() error {
 	return nil
 }
 
-func (h *ManagedHandler) durableTicket(job durableJob) *ticket {
+func (h *ManagedHandler) durableJobCandidates(job durableJob) ([]string, int) {
+	var key clientKey
+	found := false
+	for _, candidate := range h.store.snapshot() {
+		if candidate.ID == job.KeyID && candidate.Hash == job.KeyHash && !candidate.Revoked {
+			key, found = candidate, true
+			break
+		}
+	}
+	if !found {
+		return nil, -1
+	}
+	body, err := os.ReadFile(h.jobs.path(job.ID, ".body"))
+	if err != nil {
+		return accountIDs(h.accountCandidates(key)), keyConcurrencyLimit(key)
+	}
+	cost, err := estimateJob(job.Route, body, job.ContentType)
+	if err != nil {
+		return accountIDs(h.accountCandidates(key)), keyConcurrencyLimit(key)
+	}
+	accounts := h.accountCandidatesForJob(key, job.Route, cost)
+	if len(accounts) == 0 {
+		accounts = h.accountCandidates(key)
+	}
+	return accountIDs(accounts), keyConcurrencyLimit(key)
+}
+
+func (h *ManagedHandler) durableTicket(job durableJob, candidates []string, concurrencyLimit int) *ticket {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &ticket{ctx: ctx, cancel: cancel, id: job.ID, keyID: job.KeyID, route: "POST " + job.Route, queuedAt: job.QueuedAt, ready: make(chan struct{})}
+	return &ticket{
+		ctx:              ctx,
+		cancel:           cancel,
+		id:               job.ID,
+		keyID:            job.KeyID,
+		route:            "POST " + job.Route,
+		candidates:       append([]string(nil), candidates...),
+		keyMaxConcurrent: concurrencyLimit,
+		queuedAt:         job.QueuedAt,
+		ready:            make(chan struct{}),
+	}
 }
 
 func (h *ManagedHandler) serveJobAPI(w http.ResponseWriter, r *http.Request, key clientKey) {
@@ -420,7 +458,8 @@ func (h *ManagedHandler) submitDurableJob(w http.ResponseWriter, r *http.Request
 		http.Error(w, "invalid or oversized request body", http.StatusRequestEntityTooLarge)
 		return
 	}
-	if _, err := estimateJob(selected.path, body, r.Header.Get("Content-Type")); err != nil {
+	cost, err := estimateJob(selected.path, body, r.Header.Get("Content-Type"))
+	if err != nil {
 		http.Error(w, "unsupported request parameters", http.StatusBadRequest)
 		return
 	}
@@ -428,6 +467,12 @@ func (h *ManagedHandler) submitDurableJob(w http.ResponseWriter, r *http.Request
 		http.Error(w, "rotate legacy key before using durable jobs", http.StatusConflict)
 		return
 	}
+	accounts := h.accountCandidatesForJob(key, selected.path, cost)
+	if len(accounts) == 0 {
+		accounts = h.accountCandidates(key)
+	}
+	candidates := accountIDs(accounts)
+	concurrencyLimit := keyConcurrencyLimit(key)
 	var id string
 	if idem := r.Header.Get("Idempotency-Key"); idem != "" {
 		if len(idem) > 128 || strings.ContainsAny(idem, "\r\n") {
@@ -462,7 +507,7 @@ func (h *ManagedHandler) submitDurableJob(w http.ResponseWriter, r *http.Request
 		replyExistingJob(w, existing, job)
 		return
 	}
-	t := h.durableTicket(job)
+	t := h.durableTicket(job, candidates, concurrencyLimit)
 	err = h.enqueueLocked(t, keyQueueLimit(key), func() error { return h.jobs.add(job, stagedBody) })
 	h.queueMu.Unlock()
 	if err != nil {
@@ -584,7 +629,7 @@ func (h *ManagedHandler) runDurableJob(t *ticket, id string) {
 		return
 	}
 	writer := &jobResultWriter{header: make(http.Header), file: f}
-	h.executeJob(writer, request, key, selected)
+	h.executeJobWithTicket(writer, request, key, selected, t)
 	syncErr := f.Sync()
 	closeErr := f.Close()
 	if writer.err != nil || syncErr != nil || closeErr != nil {

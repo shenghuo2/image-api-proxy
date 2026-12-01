@@ -332,7 +332,7 @@ func TestArchiveStreamErrorsAndCaptureFailure(t *testing.T) {
 	}
 	waitArchiveCount(t, h, 0)
 	doManaged(t, managedRequest(t, "PUT", server.URL+"/admin/keys/"+created["client"].(map[string]any)["id"].(string), testAdminKey, map[string]any{"archive_enabled": true}), 200)
-	h.archive.dir = filepath.Join(t.TempDir(), "missing")
+	h.archive.setDir(filepath.Join(t.TempDir(), "missing"))
 	resp, err = http.DefaultClient.Do(managedRequest(t, "POST", server.URL+"/ai/generate-image", key, requestBody))
 	if err != nil {
 		t.Fatal(err)

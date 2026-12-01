@@ -13,6 +13,7 @@ const poolAccountID = "pool"
 const providerNovelAI = "novelai"
 const providerNewAPI = "new_api"
 const providerPlana = "plana"
+const maxAccountConcurrency = 64
 
 type upstreamAccount struct {
 	ID                   string   `json:"id"`
@@ -25,6 +26,7 @@ type upstreamAccount struct {
 	RelayImageOperations bool     `json:"relay_image_operations,omitempty"`
 	FallbackAccountID    string   `json:"fallback_account_id,omitempty"`
 	FallbackHighSteps    bool     `json:"fallback_high_steps,omitempty"`
+	MaxConcurrency       int      `json:"max_concurrency,omitempty"`
 }
 
 func (a upstreamAccount) provider() string {
@@ -41,6 +43,19 @@ func (a upstreamAccount) provider() string {
 func (a upstreamAccount) isRelay() bool {
 	p := a.provider()
 	return p == providerNewAPI || p == providerPlana
+}
+
+func (a upstreamAccount) maxConcurrency() int {
+	if !a.isRelay() {
+		return 1
+	}
+	if a.MaxConcurrency >= 1 && a.MaxConcurrency <= maxAccountConcurrency {
+		return a.MaxConcurrency
+	}
+	if a.provider() == providerPlana {
+		return 4
+	}
+	return 1
 }
 
 var newAPIModels = []string{

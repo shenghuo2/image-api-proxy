@@ -38,6 +38,7 @@ export interface ClientKey {
   pending_anlas: number
   remaining_anlas: number
   queue_limit: number
+  concurrency_limit: number
   revoked: boolean
   key_revealable?: boolean
   key?: string
@@ -97,6 +98,7 @@ export interface Account {
   fallback_account_id?: string
   fallback_high_steps: boolean
   fallback_reference_count: number
+  max_concurrency: number
 }
 
 export interface AccountInput {
@@ -109,6 +111,7 @@ export interface AccountInput {
   relay_image_operations?: boolean
   fallback_account_id?: string
   fallback_high_steps?: boolean
+  max_concurrency?: number
 }
 
 export interface AccountQuota {
@@ -162,6 +165,7 @@ export interface KeyPolicy {
   opus_limit_percent: number
   opus_limit_images: number
   queue_limit: number
+  concurrency_limit: number
 }
 
 export interface AdminSettings {
@@ -255,6 +259,8 @@ export interface QueueEntry {
   position?: number
   key_id?: string
   key_name: string
+  account_id?: string
+  account_name?: string
   route: string
   queued_at: string
   started_at?: string
@@ -262,7 +268,9 @@ export interface QueueEntry {
 
 export interface QueueState {
   capacity: number
+  max_concurrency?: number
   active: QueueEntry | null
+  active_list?: QueueEntry[]
   waiting: QueueEntry[]
 }
 

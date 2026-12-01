@@ -21,6 +21,7 @@ type publicAccount struct {
 	FallbackAccountID      string   `json:"fallback_account_id,omitempty"`
 	FallbackHighSteps      bool     `json:"fallback_high_steps"`
 	FallbackReferenceCount int      `json:"fallback_reference_count"`
+	MaxConcurrency         int      `json:"max_concurrency"`
 }
 
 type accountInput struct {
@@ -33,13 +34,14 @@ type accountInput struct {
 	RelayImageOperations *bool    `json:"relay_image_operations"`
 	FallbackAccountID    *string  `json:"fallback_account_id"`
 	FallbackHighSteps    *bool    `json:"fallback_high_steps"`
+	MaxConcurrency       *int     `json:"max_concurrency"`
 }
 
 func (h *ManagedHandler) viewAccount(account upstreamAccount, keys []clientKey) publicAccount {
 	_, err := h.vault.open(account.TokenCiphertext)
 	view := publicAccount{ID: account.ID, Name: account.Name, Enabled: !account.Disabled, TokenConfigured: err == nil,
 		Provider: account.provider(), Origin: account.Origin, EnabledModels: account.EnabledModels, RelayImageOperations: account.RelayImageOperations,
-		FallbackAccountID: account.FallbackAccountID, FallbackHighSteps: account.FallbackHighSteps}
+		FallbackAccountID: account.FallbackAccountID, FallbackHighSteps: account.FallbackHighSteps, MaxConcurrency: account.maxConcurrency()}
 	for _, source := range h.accounts.snapshot() {
 		if source.FallbackAccountID == account.ID {
 			view.FallbackReferenceCount++
@@ -191,6 +193,10 @@ func (h *ManagedHandler) createAccount(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid account provider, origin or models", http.StatusBadRequest)
 		return
 	}
+	if err := validateAccountMaxConcurrency(input.Provider, input.MaxConcurrency); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 	release, err := h.enter(r.Context(), "", r.Method+" "+r.URL.Path, -1)
 	if err != nil {
 		h.queueError(w, err)
@@ -227,6 +233,9 @@ func (h *ManagedHandler) createAccount(w http.ResponseWriter, r *http.Request) {
 			account.RelayImageOperations = *input.RelayImageOperations
 		} else if input.Provider == providerPlana {
 			account.RelayImageOperations = true
+		}
+		if input.MaxConcurrency != nil {
+			account.MaxConcurrency = *input.MaxConcurrency
 		}
 	}
 	if input.Enabled != nil {
@@ -292,6 +301,10 @@ func (h *ManagedHandler) updateAccount(w http.ResponseWriter, r *http.Request, i
 			http.Error(w, "invalid account origin or models", http.StatusBadRequest)
 			return
 		}
+	}
+	if err := validateAccountMaxConcurrency(targetProvider, input.MaxConcurrency); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
 	}
 	release, err := h.enter(r.Context(), "", r.Method+" "+r.URL.Path, -1)
 	if err != nil {
@@ -378,6 +391,9 @@ func (h *ManagedHandler) updateAccount(w http.ResponseWriter, r *http.Request, i
 			if input.RelayImageOperations != nil {
 				accounts[i].RelayImageOperations = *input.RelayImageOperations
 			}
+			if input.MaxConcurrency != nil && isRelayProvider(targetProvider) {
+				accounts[i].MaxConcurrency = *input.MaxConcurrency
+			}
 			accounts[i].FallbackAccountID = fallbackAccountID
 			accounts[i].FallbackHighSteps = fallbackHighSteps
 			updated = accounts[i]
@@ -389,11 +405,30 @@ func (h *ManagedHandler) updateAccount(w http.ResponseWriter, r *http.Request, i
 		http.Error(w, "account not found", http.StatusNotFound)
 		return
 	}
+	h.quotaMu.Lock()
 	delete(h.quotas, id)
 	delete(h.lastQuotaAttempt, id)
-	h.adminQuotaFetching.Delete(id)
 	h.quotaEpoch++
+	h.quotaMu.Unlock()
+	h.adminQuotaFetching.Delete(id)
+	h.wakeQueue()
 	jsonReply(w, http.StatusOK, h.viewAccount(updated, h.store.snapshot()))
+}
+
+func validateAccountMaxConcurrency(provider string, limit *int) error {
+	if limit == nil {
+		return nil
+	}
+	if !isRelayProvider(provider) {
+		if *limit != 1 {
+			return errors.New("official accounts only support concurrency 1")
+		}
+		return nil
+	}
+	if *limit < 1 || *limit > maxAccountConcurrency {
+		return errors.New("max_concurrency must be between 1 and 64")
+	}
+	return nil
 }
 
 func validAccountConfig(provider string, origin *string, models []string) bool {
@@ -446,10 +481,12 @@ func (h *ManagedHandler) deleteAccount(w http.ResponseWriter, r *http.Request, i
 		http.Error(w, "account not found", http.StatusNotFound)
 		return
 	}
+	h.quotaMu.Lock()
 	delete(h.quotas, id)
 	delete(h.lastQuotaAttempt, id)
-	h.adminQuotaFetching.Delete(id)
 	h.quotaEpoch++
+	h.quotaMu.Unlock()
+	h.adminQuotaFetching.Delete(id)
 	w.WriteHeader(http.StatusNoContent)
 }
 

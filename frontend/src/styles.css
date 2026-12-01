@@ -316,6 +316,7 @@ button:disabled { cursor: not-allowed; }
 .queue-empty.inner { padding: 26px 10px 8px; }
 .queue-active-card { border-left: 4px solid #10b981; overflow: hidden; }
 .queue-active { display: grid; grid-template-columns: 105px minmax(140px, 1fr) minmax(170px, 1.3fr) 100px; align-items: center; gap: 18px; min-height: 76px; padding: 14px 20px; background: #f8fcfa; }
+.queue-active + .queue-active { border-top: 1px solid var(--border); }
 .queue-live { display: inline-flex; align-items: center; gap: 9px; color: var(--success); font-size: 12px; font-weight: 700; white-space: nowrap; }
 .queue-key, .queue-route { display: grid; min-width: 0; gap: 4px; }
 .queue-key strong, .queue-route { overflow: hidden; color: var(--text-primary); font-size: 12px; font-weight: 650; text-overflow: ellipsis; white-space: nowrap; }

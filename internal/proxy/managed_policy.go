@@ -23,6 +23,7 @@ type keyPolicyInput struct {
 	OpusLimitMode          *string  `json:"opus_limit_mode"`
 	OpusLimitPercent       *float64 `json:"opus_limit_percent"`
 	QueueLimit             *int     `json:"queue_limit"`
+	ConcurrencyLimit       *int     `json:"concurrency_limit"`
 }
 
 func applyPolicy(k *clientKey, input keyPolicyInput) error {
@@ -67,6 +68,9 @@ func applyPolicy(k *clientKey, input keyPolicyInput) error {
 	if input.QueueLimit != nil {
 		k.QueueLimit = input.QueueLimit
 	}
+	if input.ConcurrencyLimit != nil {
+		k.ConcurrencyLimit = input.ConcurrencyLimit
+	}
 	if k.FixedLimit < -1 || k.FixedLimit > 1e9 || k.PurchasedLimit < -1 || k.PurchasedLimit > 1e9 || k.OpusLimit < -1 || k.OpusLimit > 1e7 {
 		return errors.New("invalid quota limit")
 	}
@@ -78,6 +82,9 @@ func applyPolicy(k *clientKey, input keyPolicyInput) error {
 	}
 	if keyQueueLimit(*k) < -1 || keyQueueLimit(*k) > 10000 {
 		return errors.New("queue_limit must be between -1 and 10000")
+	}
+	if limit := keyConcurrencyLimit(*k); limit < -1 || limit == 0 || limit > maxAccountConcurrency {
+		return errors.New("concurrency_limit must be -1 or between 1 and 64")
 	}
 	return nil
 }

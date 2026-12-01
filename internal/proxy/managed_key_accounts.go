@@ -16,8 +16,10 @@ func keyHasPendingReservations(key clientKey) bool {
 
 // queueMu also guards admission of synchronous and durable generation requests.
 func (h *ManagedHandler) keyHasUnfinishedRequestsLocked(keyID string) bool {
-	if h.active != nil && h.active.keyID == keyID {
-		return true
+	for _, t := range h.active {
+		if t.keyID == keyID {
+			return true
+		}
 	}
 	for _, ticket := range h.waiting {
 		if ticket.keyID == keyID && ticket.ctx.Err() == nil {

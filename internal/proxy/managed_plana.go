@@ -337,6 +337,8 @@ func (h *ManagedHandler) fetchPlanaQuota(ctx context.Context, origin, token stri
 }
 
 func (h *ManagedHandler) publishPlanaQuota(accountID string, quota upstreamQuota, refreshed time.Time) *quotaSnapshot {
+	h.quotaMu.Lock()
+	defer h.quotaMu.Unlock()
 	if prev := h.quotas[accountID]; prev != nil && prev.Official.Plana != nil {
 		if quota.Plana == nil {
 			quota.Plana = &planaBalance{}
@@ -373,12 +375,16 @@ func (h *ManagedHandler) publishPlanaQuota(accountID string, quota upstreamQuota
 		Refreshed:       refreshed,
 	}
 	h.quotas[accountID] = snapshot
-	return snapshot
+	return cloneQuotaSnapshot(snapshot)
 }
 
 func (h *ManagedHandler) markPlanaQuotaStale(accountID string) {
-	if snapshot := h.quotas[accountID]; snapshot != nil {
-		snapshot.PlanaStale = true
+	h.quotaMu.Lock()
+	defer h.quotaMu.Unlock()
+	if prev := h.quotas[accountID]; prev != nil {
+		next := cloneQuotaSnapshot(prev)
+		next.PlanaStale = true
+		h.quotas[accountID] = next
 	}
 }
 
@@ -387,14 +393,19 @@ func (h *ManagedHandler) applyPlanaResponseBalance(accountID string, headers htt
 	if hb == nil {
 		return
 	}
-	snapshot := h.quotas[accountID]
-	if snapshot == nil {
+	h.quotaMu.Lock()
+	defer h.quotaMu.Unlock()
+	prev := h.quotas[accountID]
+	var snapshot *quotaSnapshot
+	if prev == nil {
 		snapshot = &quotaSnapshot{
 			LocalBudgetOnly: true,
 			PlanaOpus:       true,
 			UnknownBalance:  true,
 			Official:        upstreamQuota{Active: true, Tier: 3},
 		}
+	} else {
+		snapshot = cloneQuotaSnapshot(prev)
 	}
 	bal := clonePlanaBalance(snapshot.Official.Plana)
 	if bal == nil {

@@ -395,6 +395,7 @@ function AccountsPage({ accounts, keys, quota, busy, onCreate, onEdit, onDelete,
 
           <div className="account-meta-tags">
             <span className="meta-pill">固定密钥 {fmt(account.key_count)} 把</span>
+            {relay && <span className="meta-pill">并发上限 {fmt(account.max_concurrency)}</span>}
             {relay && <span className="meta-pill">图生图/重绘：{account.relay_image_operations ? '中转站' : '备用官方'}</span>}
             {fallbackName && <span className="meta-pill">备用：{fallbackName}</span>}
             {relay && account.fallback_high_steps && <span className="meta-pill accent">&gt;28 steps 官方补充</span>}
@@ -432,7 +433,7 @@ function KeysPage({ params, updateParams, keys, onCreate, onEdit, onReconcile, o
     <div className="page-intro"><div><span className="eyebrow">ACCESS CONTROL</span><h1>密钥管理</h1><p>{fmt(keys.filter((key) => !key.revoked).length)} 把有效密钥</p></div><Button label="签发密钥" variant="primary" icon={<Plus size={17} />} onClick={onCreate} /></div>
     <section className="page-section key-section"><div className="section-heading key-heading"><div><h2>分发密钥</h2></div><div className="table-tools"><label className="search-field"><Search size={16} /><input aria-label="搜索密钥" placeholder="搜索名称或 ID" value={search} onChange={(event) => changeFilter('q', event.target.value, true)} /></label><select aria-label="筛选密钥状态" value={filter} onChange={(event) => changeFilter('status', event.target.value === 'active' ? '' : event.target.value)}><option value="active">有效</option><option value="all">全部</option><option value="revoked">已撤销</option></select></div></div>
       <div className="surface-card table-card">
-        <div className="table-scroll"><table className="data-table key-table"><thead><tr><th>密钥</th><th>状态</th><th>订阅点数</th><th>付费购入点数</th><th>已分配 / 剩余</th><th>Opus 配额</th><th>成功生成</th><th className="num">排队上限</th><th className="num">待核对</th><th className="actions-head">操作</th></tr></thead><tbody>{visible.map((item) => {
+        <div className="table-scroll"><table className="data-table key-table"><thead><tr><th>密钥</th><th>状态</th><th>订阅点数</th><th>付费购入点数</th><th>已分配 / 剩余</th><th>Opus 配额</th><th>成功生成</th><th className="num">并发 / 排队上限</th><th className="num">待核对</th><th className="actions-head">操作</th></tr></thead><tbody>{visible.map((item) => {
           const pendingTotal = item.pending_anlas + item.opus_pending_images
           return <tr key={item.id}>
             <td><KeyIdentity item={item} /></td>
@@ -442,7 +443,7 @@ function KeysPage({ params, updateParams, keys, onCreate, onEdit, onReconcile, o
             <td><div className="table-number">{fmtLimit(item.allocated_anlas)} <small>/ {fmtLimit(item.remaining_anlas)}</small></div></td>
             <td><div className="table-number" title={item.opus_limit_mode === 'percent' ? `累计已生成 ${fmt(item.opus_used_images)} 次` : undefined}>{fmt(opusShown(item))} <small>/ {opusLimit(item)}</small></div><div className="mini-track"><span className="purple" style={{ width: `${clampPercent(opusShown(item), item.opus_effective_limit_images)}%` }} /></div>{item.opus_limit_mode === 'percent' && <small>{item.opus_limit_percent}% 回充 · 累计 {fmt(committedOpus(item))}{item.opus_predicted ? ' · 含预测' : ''}</small>}</td>
             <td><div className="table-number">{fmt(item.successful_generations)} <small>次</small></div><small>{fmt(item.successful_images)} 张</small></td>
-            <td className="num">{fmtLimit(item.queue_limit)}</td>
+            <td className="num">{fmtLimit(item.concurrency_limit)} / {fmtLimit(item.queue_limit)}</td>
             <td className="num">{pendingTotal > 0 && !item.revoked ? <button type="button" className="pending-pill" onClick={() => onReconcile(item)} title={`核对 ${item.name}`}>{fmt(pendingTotal)}</button> : <span className="muted-text">{pendingTotal > 0 ? fmt(pendingTotal) : '—'}</span>}</td>
             <td className="actions-col"><KeyActions item={item} onEdit={() => onEdit(item)} onReconcile={() => onReconcile(item)} onRevoke={() => onRevoke(item)} onReveal={() => onReveal(item)} onRotate={() => onRotate(item)} /></td>
           </tr>
@@ -459,7 +460,7 @@ function KeysPage({ params, updateParams, keys, onCreate, onEdit, onReconcile, o
             <span>已分配 / 剩余 <b>{fmtLimit(item.allocated_anlas)} / {fmtLimit(item.remaining_anlas)}</b></span>
             <span>Opus {item.opus_limit_mode === 'percent' ? '当前可用' : '累计使用'} <b>{fmt(opusShown(item))} / {opusLimit(item)}</b></span>
             <span>成功生成 <b>{fmt(item.successful_generations)} 次 · {fmt(item.successful_images)} 张</b></span>
-            <span>排队上限 <b>{fmtLimit(item.queue_limit)}</b></span>
+            <span>并发 / 排队上限 <b>{fmtLimit(item.concurrency_limit)} / {fmtLimit(item.queue_limit)}</b></span>
           </div>
           <div className="mobile-key-foot">
             <div>{pendingTotal > 0 && !item.revoked ? <button type="button" className="pending-pill" onClick={() => onReconcile(item)}>待核对 {fmt(pendingTotal)}</button> : <span className="muted-text">无待核对</span>}</div>
@@ -567,13 +568,13 @@ function useSettingsDraft<T extends string | number>(source: T | undefined, fall
   return [draft, setDraft] as const
 }
 
-const emptyPolicy: KeyPolicy = { name: '', account_id: 'pool', allow_fixed_anlas: false, fixed_anlas_limit: 0, allow_purchased_anlas: false, purchased_anlas_limit: 0, allow_opus: false, opus_limit_mode: 'images', opus_limit_percent: 0, opus_limit_images: 0, allow_multi_image: false, allow_fallback_high_steps: false, archive_enabled: true, queue_limit: -1 }
+const emptyPolicy: KeyPolicy = { name: '', account_id: 'pool', allow_fixed_anlas: false, fixed_anlas_limit: 0, allow_purchased_anlas: false, purchased_anlas_limit: 0, allow_opus: false, opus_limit_mode: 'images', opus_limit_percent: 0, opus_limit_images: 0, allow_multi_image: false, allow_fallback_high_steps: false, archive_enabled: true, queue_limit: -1, concurrency_limit: -1 }
 
 function KeyForm({ existing, accounts, multiImageAvailable, busy, error, onSave, onClose }: { existing?: ClientKey; accounts: Account[]; multiImageAvailable: boolean; busy: boolean; error: string | null; onSave: (policy: KeyPolicy) => Promise<void>; onClose: () => void }) {
   const [policy, setPolicy] = useState<KeyPolicy>(existing ? {
     name: existing.name, account_id: existing.account_id, allow_fixed_anlas: existing.allow_fixed_anlas, fixed_anlas_limit: existing.fixed_anlas_limit,
     allow_purchased_anlas: existing.allow_purchased_anlas, purchased_anlas_limit: existing.purchased_anlas_limit,
-    allow_opus: existing.allow_opus, opus_limit_mode: existing.opus_limit_mode, opus_limit_percent: existing.opus_limit_percent, opus_limit_images: existing.opus_limit_images, allow_multi_image: existing.allow_multi_image, allow_fallback_high_steps: existing.allow_fallback_high_steps ?? false, archive_enabled: existing.archive_enabled, queue_limit: existing.queue_limit,
+    allow_opus: existing.allow_opus, opus_limit_mode: existing.opus_limit_mode, opus_limit_percent: existing.opus_limit_percent, opus_limit_images: existing.opus_limit_images, allow_multi_image: existing.allow_multi_image, allow_fallback_high_steps: existing.allow_fallback_high_steps ?? false, archive_enabled: existing.archive_enabled, queue_limit: existing.queue_limit, concurrency_limit: existing.concurrency_limit ?? -1,
   } : emptyPolicy)
   const update = <K extends keyof KeyPolicy>(key: K, value: KeyPolicy[K]) => setPolicy((previous) => ({ ...previous, [key]: value }))
   const accountChangeBlockedReason = existing?.account_change_blocked_reason ?? (existing && (existing.pending_anlas > 0 || existing.opus_pending_images > 0 || Object.values(existing.opus_pending_by_account ?? {}).some((pending) => pending > 0)) ? 'pending_reservations' : undefined)
@@ -585,8 +586,10 @@ function KeyForm({ existing, accounts, multiImageAvailable, busy, error, onSave,
   const opusAvailable = !selectedNewAPIOnly || Boolean(fallbackAccount)
   const highStepFallbackApplies = selectedNewAPI || policy.account_id === 'pool'
   const highStepFallbackReady = accounts.some((account) => isRelayProvider(account.provider) && account.enabled && account.fallback_high_steps && (policy.account_id === 'pool' || account.id === policy.account_id) && accounts.some((fallback) => fallback.id === account.fallback_account_id && fallback.provider === 'novelai' && fallback.enabled))
+  const invalidConcurrency = !Number.isInteger(policy.concurrency_limit) || policy.concurrency_limit === 0 || policy.concurrency_limit < -1 || policy.concurrency_limit > 64
   const submit = (event: FormEvent) => {
     event.preventDefault()
+    if (invalidConcurrency) return
     void onSave(selectedPlana && policy.opus_limit_mode !== 'images' ? { ...policy, opus_limit_mode: 'images' } : policy)
   }
   return <form className="modal-form" onSubmit={submit}>
@@ -596,6 +599,7 @@ function KeyForm({ existing, accounts, multiImageAvailable, busy, error, onSave,
       <div className="field"><label htmlFor="key-account">上游账号</label><select id="key-account" name="account_id" autoComplete="off" value={policy.account_id} onChange={(event) => { const accountID = event.target.value; const account = accounts.find((item) => item.id === accountID); setPolicy((previous) => ({ ...previous, account_id: accountID, allow_opus: account?.provider === 'new_api' && !account?.fallback_account_id ? false : previous.allow_opus, opus_limit_mode: account?.provider === 'plana' ? 'images' : previous.opus_limit_mode })) }} disabled={busy || Boolean(accountChangeBlockedReason)} aria-describedby="key-account-hint"><option value="pool">已启用账号轮询</option>{accounts.map((account) => <option key={account.id} value={account.id} disabled={!account.enabled && policy.account_id !== account.id}>{account.name}{account.enabled ? '' : '（已停用）'}</option>)}</select><small id="key-account-hint" role="status">{accountChangeBlockedReason === 'unfinished_requests' ? '此密钥有未完成请求，请等待完成或取消排队任务后再切换。' : accountChangeBlockedReason === 'pending_reservations' ? '请先核对待处理额度，再切换上游账号。' : '切换影响之后的请求，保留此密钥及累计用量；目标账号会重新校验剩余预算和 Opus 份额。'}</small></div>
       {selectedNewAPI && fallbackAccount && <p className="modal-note">{selectedAccount?.relay_image_operations ? (selectedAccount?.provider === 'plana' ? '文生图、图生图、重绘、V5 超分和 Vibe 编码使用 Plana 中转站；Enhance 和导演工具交给 ' : '图生图和重绘使用中转站；Enhance 和图片工具交给 ') : '图生图、重绘、Enhance 和图片工具交给 '}{fallbackAccount.name}，仍计入此密钥用量，并使用以下点数和 Opus 权限。</p>}
       <div className="field"><label htmlFor="queue-limit">最多等待请求（-1 不限，0 不排队）</label><NumberInput id="queue-limit" min="-1" max="10000" step="1" value={policy.queue_limit} onChange={(value) => update('queue_limit', value)} required /></div>
+      <div className="field"><label htmlFor="concurrency-limit">最大并发数（-1 不限，1–64）</label><NumberInput id="concurrency-limit" min="-1" max="64" step="1" value={policy.concurrency_limit} onChange={(value) => update('concurrency_limit', value)} required />{invalidConcurrency ? <small className="form-error" role="alert">并发上限不能为 0，请填写 -1（不限）或 1–64。</small> : <small>-1 表示不单独限制此密钥，与其他密钥共享上游账号的并发槽。</small>}</div>
 
       <div className="form-group-label">额度与预算</div>
       <div className="policy-row"><div className="policy-row-top"><div><strong>{selectedPlana ? '对标官方点数预算' : selectedNewAPI ? '本地点数预算' : '订阅点数'}</strong><small>{selectedPlana ? '仅扣减官方需付点数的部分（大图、>28 步、多图、>4 张 Vibe、Director 参考、超分、Vibe 编码）；上游点数和钱包仅在管理端展示' : selectedNewAPI ? '按公式参考点数扣减；上游实际余额未知' : '订阅获得的 Anlas'}</small></div><label className="switch"><input type="checkbox" checked={policy.allow_fixed_anlas} onChange={(event) => update('allow_fixed_anlas', event.target.checked)} aria-label={selectedPlana ? '允许使用对标官方点数预算' : selectedNewAPI ? '允许使用本地点数预算' : '允许使用订阅点数'} /><span /></label></div><div className="field inline"><label htmlFor="fixed-limit">累计上限（-1 为不限）</label><NumberInput id="fixed-limit" min="-1" max="1000000000" step="1" value={policy.fixed_anlas_limit} onChange={(value) => update('fixed_anlas_limit', value)} /></div></div>
@@ -608,7 +612,7 @@ function KeyForm({ existing, accounts, multiImageAvailable, busy, error, onSave,
       <div className="policy-row"><div className="policy-row-top"><div><strong>参与图片归档</strong><small>只影响之后成功生成的图片</small></div><label className="switch"><input type="checkbox" checked={policy.archive_enabled} onChange={(event) => update('archive_enabled', event.target.checked)} aria-label="允许此密钥参与归档" /><span /></label></div></div>
       {error && <div className="form-error" role="alert">{error}</div>}
     </div>
-    <div className="modal-footer"><Button label="取消" variant="secondary" onClick={onClose} /><Button label={existing ? '保存更改' : '签发密钥'} variant="primary" type="submit" isLoading={busy} /></div>
+    <div className="modal-footer"><Button label="取消" variant="secondary" onClick={onClose} /><Button label={existing ? '保存更改' : '签发密钥'} variant="primary" type="submit" isLoading={busy} isDisabled={invalidConcurrency} /></div>
   </form>
 }
 
@@ -622,15 +626,19 @@ function AccountForm({ existing, accounts, busy, error, onSave, onClose }: { exi
   const [fallbackAccountID, setFallbackAccountID] = useState(existing?.fallback_account_id ?? '')
   const [relayImageOperations, setRelayImageOperations] = useState(existing?.relay_image_operations ?? false)
   const [fallbackHighSteps, setFallbackHighSteps] = useState(existing?.fallback_high_steps ?? false)
+  const [maxConcurrency, setMaxConcurrency] = useState(existing?.max_concurrency ?? (provider === 'plana' ? 4 : 1))
   const relay = isRelayProvider(provider)
   const handleProviderChange = (next: Account['provider']) => {
     setProvider(next)
     if (next === 'plana') {
       if (!origin.trim()) setOrigin('https://nai.sora214.top')
       if (!existing) setRelayImageOperations(true)
+      if (!existing || (existing.provider === 'new_api' && maxConcurrency === 1)) setMaxConcurrency(4)
+    } else if (!existing) {
+      setMaxConcurrency(1)
     }
   }
-  return <form className="modal-form" onSubmit={(event) => { event.preventDefault(); void onSave({ name: name.trim(), token: token.trim(), enabled, provider, ...(relay ? { origin: origin.trim(), enabled_models: models, relay_image_operations: relayImageOperations, fallback_account_id: fallbackAccountID, fallback_high_steps: fallbackHighSteps } : {}) }) }}>
+  return <form className="modal-form" onSubmit={(event) => { event.preventDefault(); void onSave({ name: name.trim(), token: token.trim(), enabled, provider, ...(relay ? { origin: origin.trim(), enabled_models: models, relay_image_operations: relayImageOperations, fallback_account_id: fallbackAccountID, fallback_high_steps: fallbackHighSteps, max_concurrency: maxConcurrency } : {}) }) }}>
     <div className="modal-scroll">
       <div className="form-group-label">身份与接入</div>
       <div className="field"><label htmlFor="account-name">账号名称</label><input id="account-name" value={name} maxLength={80} onChange={(event) => setName(event.target.value)} required autoFocus /></div>
@@ -639,6 +647,7 @@ function AccountForm({ existing, accounts, busy, error, onSave, onClose }: { exi
       <div className="form-group-label">模型与路由策略</div>
       <fieldset className="model-options"><legend>启用模型</legend>{newAPIModelOptions.map(([id, label]) => <label key={id}><input type="checkbox" checked={models.includes(id)} onChange={(event) => setModels((current) => event.target.checked ? [...current, id] : current.filter((model) => model !== id))} />{label}</label>)}</fieldset>{provider === 'plana' ? <p className="modal-note">Plana 支持文生图、图生图、重绘、V5 超分与 Vibe 编码，并同步展示上游点数与钱包余额。</p> : <p className="modal-note">4.5 Full 的流式请求可能返回上游 402。</p>}
       <div className="policy-row"><div className="policy-row-top"><div><strong><label htmlFor="account-relay-images">图生图和重绘使用中转站</label></strong><small id="account-relay-images-hint">{provider === 'plana' ? 'Plana 原生支持图生图和重绘，建议保持开启；按此密钥的本地点数预算计费。Enhance 和导演工具仍使用备用官方账号。' : '仅在中转站支持时开启，例如 nai.sora214.top。按此密钥的本地点数预算计费，模型权限照常生效；关闭时使用备用官方账号。Enhance 和图片工具仍使用备用账号。'}</small></div><label className="switch"><input id="account-relay-images" name="relay_image_operations" type="checkbox" checked={relayImageOperations} disabled={busy} onChange={(event) => setRelayImageOperations(event.target.checked)} aria-label="图生图和重绘使用中转站" aria-describedby="account-relay-images-hint" /><span /></label></div></div>
+      <div className="field" style={{ marginTop: '14px' }}><label htmlFor="account-concurrency">最大并发数（1–64）</label><NumberInput id="account-concurrency" min="1" max="64" step="1" value={maxConcurrency} disabled={busy} onChange={setMaxConcurrency} required /><small>同一时刻允许向该中转站并发发送的请求数（Plana 默认 4）；官方账号与回退到官方的请求仍固定为单并发。</small></div>
       <div className="field" style={{ marginTop: '14px' }}><label htmlFor="account-fallback">备用官方账号</label><select id="account-fallback" value={fallbackAccountID} onChange={(event) => { setFallbackAccountID(event.target.value); if (!event.target.value) setFallbackHighSteps(false) }}><option value="">不使用备用账号</option>{accounts.filter((account) => account.provider === 'novelai').map((account) => <option key={account.id} value={account.id} disabled={!account.enabled && account.id !== fallbackAccountID}>{account.name}{account.enabled ? '' : '（已停用）'}</option>)}</select></div><p className="modal-note">{provider === 'plana' ? (relayImageOperations ? 'Enhance 和导演增强工具使用备用账号；V5 超分与 Vibe 编码直接走 Plana。' : '图生图、重绘、Enhance 和导演增强工具使用备用账号；V5 超分与 Vibe 编码直接走 Plana。') : (relayImageOperations ? 'Enhance、超分、Vibe 编码和导演工具使用备用账号。' : '图生图、重绘、Enhance、超分、Vibe 编码和导演工具使用备用账号。')}请在设备密钥中授权所需点数或 Opus；修改备用账号前需关闭绑定密钥的 Opus 并处理其待核对量。</p><div className="policy-row"><div className="policy-row-top"><div><strong>允许备用官方账号补充超过 28 steps</strong><small>账号总开关；开启后，还需在各密钥中单独授权，29–50 steps 才使用备用官方账号。关闭时，交给中转站的请求继续走中转站；使用备用账号的图生图、重绘和 Enhance 最多 28 steps。</small></div><label className="switch"><input type="checkbox" checked={fallbackHighSteps} disabled={busy || !fallbackAccountID || (!fallbackHighSteps && !accounts.find((account) => account.id === fallbackAccountID)?.enabled)} onChange={(event) => setFallbackHighSteps(event.target.checked)} aria-label="允许备用官方账号补充超过 28 steps" /><span /></label></div></div></>}
 
       <div className="form-group-label">凭据与状态</div>

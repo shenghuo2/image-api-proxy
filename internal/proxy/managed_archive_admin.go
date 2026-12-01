@@ -111,7 +111,7 @@ func (h *ManagedHandler) serveAdminImages(w http.ResponseWriter, r *http.Request
 		http.Error(w, "invalid image path", 500)
 		return
 	}
-	f, err := http.Dir(h.archive.dir).Open(name)
+	f, err := http.Dir(h.archive.archiveDir()).Open(name)
 	if err != nil {
 		http.NotFound(w, r)
 		return

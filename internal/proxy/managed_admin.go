@@ -45,6 +45,7 @@ type publicKey struct {
 	SuccessfulImages           int64            `json:"successful_images"`
 	FormulaAnlas               int64            `json:"formula_anlas"`
 	QueueLimit                 int              `json:"queue_limit"`
+	ConcurrencyLimit           int              `json:"concurrency_limit"`
 	AllocatedAnlas             int64            `json:"allocated_anlas"`
 	SpentAnlas                 int64            `json:"spent_anlas"`
 	PendingAnlas               int64            `json:"pending_anlas"`
@@ -69,11 +70,12 @@ func viewKey(k clientKey) publicKey {
 		OpusLimitMode:          opusMode(k), OpusLimitPercent: k.OpusLimitPercent, OpusEffectiveLimit: opusEffectiveLimit(k),
 		OpusPending: k.OpusPending, OpusRemaining: displayRemaining(opusRemaining(k)),
 		SuccessfulGenerations: k.SuccessfulGenerations, SuccessfulImages: k.SuccessfulImages, FormulaAnlas: k.FormulaAnlas,
-		QueueLimit:     keyQueueLimit(k),
-		AllocatedAnlas: allocatedAnlas(k),
-		SpentAnlas:     k.FixedSpent + k.PurchasedSpent,
-		PendingAnlas:   k.FixedPending + k.PurchasedPending,
-		RemainingAnlas: remaining(k), Revoked: k.Revoked,
+		QueueLimit:       keyQueueLimit(k),
+		ConcurrencyLimit: keyConcurrencyLimit(k),
+		AllocatedAnlas:   allocatedAnlas(k),
+		SpentAnlas:       k.FixedSpent + k.PurchasedSpent,
+		PendingAnlas:     k.FixedPending + k.PurchasedPending,
+		RemainingAnlas:   remaining(k), Revoked: k.Revoked,
 	}
 }
 
@@ -727,6 +729,7 @@ func (h *ManagedHandler) setPolicy(w http.ResponseWriter, r *http.Request, id st
 		http.Error(w, err.Error(), http.StatusConflict)
 		return
 	}
+	h.wakeQueue()
 	jsonReply(w, http.StatusOK, h.viewKey(updated))
 }
 
@@ -802,8 +805,10 @@ func (h *ManagedHandler) reconcile(w http.ResponseWriter, r *http.Request, id st
 	}
 	// A previous refresh may already include the actual upstream charge.
 	// Re-fetch after manual reconciliation instead of applying its delta twice.
+	h.quotaMu.Lock()
 	h.quotas = make(map[string]*quotaSnapshot)
 	h.lastQuotaAttempt = make(map[string]time.Time)
 	h.quotaEpoch++
+	h.quotaMu.Unlock()
 	jsonReply(w, http.StatusOK, h.viewKey(updated))
 }

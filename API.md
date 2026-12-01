@@ -81,16 +81,16 @@ curl -H "Authorization: Bearer $ADMIN_KEY" -H 'Content-Type: application/json' \
 | --- | --- |
 | `GET /admin/quota` | 读取各账号缓存额度与汇总；`account_quotas` 按账号列出，`account_errors` 标记暂不可用账号 |
 | `POST /admin/quota/refresh` | 请求刷新各已启用账号的官方快照；每账号距上次成功刷新不足 30 秒时返回缓存 |
-| `GET /admin/accounts` | 列出账号类型、名称、启停状态、上游地址、模型开关及固定绑定的 key 数量；不返回 Token |
+| `GET /admin/accounts` | 列出账号类型、名称、启停状态、上游地址、模型开关、`max_concurrency` 及固定绑定的 key 数量；不返回 Token |
 | `POST /admin/accounts` | 添加官方账号：`{"name":"账号二","token":"<NovelAI Token>","enabled":true}`；添加中转站见下文 |
-| `PUT /admin/accounts/{id}` | 修改名称、替换 Token/Key、地址、模型开关或 `enabled`；账号类型不可修改 |
+| `PUT /admin/accounts/{id}` | 修改名称、替换 Token/Key、地址、模型开关、`max_concurrency` 或 `enabled`；账号类型不可修改 |
 | `DELETE /admin/accounts/{id}` | 删除没有绑定 key 的账号；有固定绑定 key 时先处理 key |
 | `GET /admin/accounts/{id}/quota` | 查询单账号缓存额度及有限固定分配额 |
 | `POST /admin/accounts/{id}/quota/refresh` | 请求刷新单账号额度；受最短 30 秒刷新间隔限制 |
 | `GET /admin/keys?include_secret=false` | 列出每把 key 的权限、额度与状态；不解密或返回明文，`key_revealable` 表示存有可供查看的密文 |
 | `GET /admin/keys` | 兼容旧客户端，仍对可解密的新 key 返回 `key`；新集成应显式使用 `include_secret=false` |
 | `POST /admin/keys/{id}/reveal` | 显式查看单把 key，返回 `{"key":"pst-..."}`；旧哈希或无法解密的 key 返回 409，需轮换 |
-| `GET /admin/queue` | 读取当前执行请求、等待池顺序、持久化任务 ID、请求来源 key 名称及全局等待容量；只读取本地队列，不请求官方额度 |
+| `GET /admin/queue` | 读取当前执行列表、等待池顺序、持久化任务 ID、请求来源 key/账号名称、最大并发容量及全局等待容量；只读取本地队列，不请求官方额度 |
 | `GET /admin/usage/hours` | 最近至多 8 天的成功生成时间桶，供“用量统计”热力图使用 |
 | `GET /admin/settings` | 查看全局多图、归档及管理页面路径设置 |
 | `GET /admin/logs` | 查询生成和图片工具请求日志，支持过滤和游标分页 |
@@ -120,15 +120,15 @@ curl -H "Authorization: Bearer $ADMIN_KEY" -H 'Content-Type: application/json' \
 
 `allow_fallback_high_steps` 是逐 key 的官方高步数补充权限，新 key 及缺少此字段的旧 key 默认 `false`。可在 `POST /admin/keys` 或 `PUT /admin/keys/{id}` 设置，更新时省略则保留现值，`GET /admin/keys` 和客户端 `/quota` 均返回此字段。可先保存 key 的授权，实际生效还需所选中转账号开启 `fallback_high_steps` 并配置启用的备用官方账号。账号池 key 的授权作用于池中的中转账号；直接使用官方账号按原权限生成。
 
-`queue_limit` 设置每把 key 同时占用的**等待位置数**，不计正在执行的请求。`-1` 表示不设逐 key 上限（旧 key 和新 key 默认值），`0` 表示该 key 只能在队列空闲时立即执行，正整数最多为 10000。修改上限只影响后续入队，不会踢出已经等待的请求。所有 key 仍受全局 `PROXY_QUEUE_SIZE` 限制。客户端 `/quota` 返回 `queue_limit`、全局 `queue_length` 和该 key 的 `key_queue_length`。
+`queue_limit` 设置每把 key 同时占用的**等待位置数**，不计正在执行的请求。`-1` 表示不设逐 key 上限（旧 key 和新 key 默认值），`0` 表示该 key 只能在有可用并发槽且无排队的全局屏障时立即执行，正整数最多为 10000。修改上限只影响后续入队，不会踢出已经等待的请求。所有 key 仍受全局 `PROXY_QUEUE_SIZE` 限制。`concurrency_limit` 设置每把 key 可同时占用的**执行并发槽上限**：`-1` 表示不单独限制（默认值，与其他 key 共享目标账号并发槽），正整数范围 `1–64`（`0` 会返回 400）；`GET /admin/keys`、`GET /quota` 均返回 `concurrency_limit`，`POST /admin/keys` 与 `PUT /admin/keys/{id}` 可调整。客户端 `/quota` 返回 `queue_limit`、`concurrency_limit`、全局 `queue_length` 和该 key 的 `key_queue_length`。
 
-`account_id` 选择上游账号。新 key 默认 `pool`，每次生成从已启用账号依次轮询，跳过额度不足或暂不可用的账号；也可指定 `GET /admin/accounts` 返回的账号 ID 进行固定绑定。停用账号后，池不会再选它，固定绑定的 key 在重新启用前不可生成。旧账本中没有 `account_id` 的 key 继续绑定 `default` 账号；已有已结算用量的 key 可通过 `PUT /admin/keys/{id}` 更换 `account_id`，在固定账号与账号池之间切换；原 key、累计点数/Opus 消耗及生成统计保留，后续请求使用新策略。所有账号共用同一条 FIFO 队列，不会跨账号并发转发。账号 Token 在服务端加密保存；更换管理员密钥后需重新录入无法解密的账号 Token。
+`account_id` 选择上游账号。新 key 默认 `pool`，每次生成从已启用账号依次轮询，跳过额度不足或并发槽已满/暂不可用的账号；也可指定 `GET /admin/accounts` 返回的账号 ID 进行固定绑定。停用账号后，池不会再选它，固定绑定的 key 在重新启用前不可生成。旧账本中没有 `account_id` 的 key 继续绑定 `default` 账号；已有已结算用量的 key 可通过 `PUT /admin/keys/{id}` 更换 `account_id`，在固定账号与账号池之间切换；原 key、累计点数/Opus 消耗及生成统计保留，后续请求使用新策略。并发按账号独立控制槽位：NovelAI 官方账号及回退到官方备用账号的请求固定单并发（`max_concurrency: 1`），**Plana 中转站**默认 `max_concurrency: 4`、**New API 中转站**默认 `max_concurrency: 1`（均可在 `1–64` 间配置），不同账号可并行转发。账号 Token 在服务端加密保存；更换管理员密钥后需重新录入无法解密的账号 Token。
 
 切换上游前，该 key 必须没有正在执行或排队的同步/持久化请求，也不能有点数、Opus 或逐账号 bucket 的待核对预留；不满足时返回 409，需等待完成、取消排队任务或先核对额度。检查与策略提交会和请求入队互斥，避免切换期间已有请求被改走新账号。仅修改名称、额度等且 `account_id` 不变时，不受此切换限制。
 
 切换时重新校验目标账号是否启用、剩余预算能否分配及 Opus 权限/比例份额，不会重置累计上限：例如上限 1000、已用 200，换账号后仍剩 800。Opus 比例余额保留实际账号归属；不再使用的账号释放其余额，共用同一官方账号的余额保留，新加入账号按当前可分配额度初始化一次。转到无官方备用的中转站时须关闭 `allow_opus`。切换失败会回滚配置和账本。`GET /admin/keys`、`GET /quota` 在暂不可切换时返回 `account_change_blocked_reason`，值为 `unfinished_requests` 或 `pending_reservations`，可切换时省略。
 
-中转站账号示例：`{"name":"中转站","provider":"new_api","origin":"https://relay.example.com","token":"<中转站 Key>","enabled_models":["nai-diffusion-4-5-full","nai-diffusion-4-5-curated","nai-diffusion-5-full","nai-diffusion-5-curated"],"fallback_account_id":"default","fallback_high_steps":false,"relay_image_operations":false}`。Plana 中转站使用 `"provider":"plana"`（如 `"origin":"https://nai.sora214.top"`，创建时 `relay_image_operations` 默认 `true`），且支持通过 `PUT /admin/accounts/{id}` 在 `new_api` 与 `plana` 之间切换（官方与中转类型不可互转）。
+中转站账号示例：`{"name":"中转站","provider":"new_api","origin":"https://relay.example.com","token":"<中转站 Key>","enabled_models":["nai-diffusion-4-5-full","nai-diffusion-4-5-curated","nai-diffusion-5-full","nai-diffusion-5-curated"],"fallback_account_id":"default","fallback_high_steps":false,"relay_image_operations":false,"max_concurrency":1}`。Plana 中转站使用 `"provider":"plana"`（如 `"origin":"https://nai.sora214.top"`，创建时 `relay_image_operations` 默认 `true`、`max_concurrency` 默认 `4`，可设为 `1–64`），且支持通过 `PUT /admin/accounts/{id}` 在 `new_api` 与 `plana` 之间切换（官方与中转类型不可互转）。官方账号的 `max_concurrency` 固定为 `1`，传其他值返回 400。
 
 `plana` 账号支持原生文生图、图生图、重绘、V5 扩散超分（`/ai/upscale`）和 Vibe 编码（`/ai/encode-vibe`），导演增强（`/ai/augment-image`）和 Enhance Max 仍需备用官方账号。绑定 `plana` 账号的密钥拆分为两套独立本地配额：**Opus 免费配额张数**（通过 `allow_opus` 与按次数 `opus_limit_images` 控制，符合官方免费尺寸、≤28 steps 且单张时强制扣减 1 张 Opus 配额且基础图 0 点，未开启或用完直接以 402 拒绝；不支持 `percent` 比例模式）与 **对标官方点数预算**（仅扣减官方需付点数的部分，如额外 Vibe / Director 参考、大图、>28 步、多图、超分及 Vibe 编码）；`new_api` 中转站保持纯公式参考点数计费。管理接口（`GET /admin/quota`、`GET /admin/accounts/{id}/quota`）会自动请求 Plana 上游 `/user/subscription` 并同步生成响应中的 `X-Plana-Points`、`X-Plana-Balance`、`X-Plana-Price` 头，在面板展示 `plana_points`、`plana_wallet_yuan`、`plana_wallet_fen`、`plana_allocated_opus_images`、`plana_unlimited_opus_keys` 及全账号/逐账号 `allocated_anlas`，同时剥离上游 Plana 计费响应头，不泄露给下游客户端；上游钱包/点数仅作展示，不阻断本地预算分配，上游查询瞬时失败不阻塞生成。
 
@@ -230,9 +230,9 @@ curl -X DELETE -H "Authorization: Bearer $ADMIN_KEY" \
 
 ## 排队与结算
 
-所有触达上游的调用按入队顺序逐个执行。等待中的普通同步客户端断开后会立即移出等待池；持久化任务提交后不依赖客户端连接。生成流在整个响应结束后才释放队列。`PROXY_QUEUE_SIZE` 默认容纳 64 个等待请求，达到全局或逐 key 上限时返回 429 和 `Retry-After: 2`，响应体分别为 `queue full` 或 `key queue full`。排队时不预扣额度，轮到请求时再检查权限与剩余额度；前面的请求耗尽额度后，后续请求可能被拒绝。请求体上限 64 MiB；普通同步请求轮到执行时在内存中暂存完整请求体，持久化任务入队前先将请求体写入磁盘。
+队列调度按上游账号与客户端 key 并发上限协同分配槽位：同账号槽位在 `max_concurrency` 内可并发转发，不同账号互相独立；受客户端 key 的 `concurrency_limit` 约束，管理员对账号或密钥的变更等全局操作以严格 FIFO 独占屏障执行（需等待活跃槽清空）。等待中的普通同步客户端断开后会立即移出等待池；持久化任务提交后不依赖客户端连接。生成流在整个响应结束后才释放并发槽。`PROXY_QUEUE_SIZE` 默认容纳 64 个等待请求，达到全局或逐 key 上限时返回 429 和 `Retry-After: 2`，响应体分别为 `queue full` 或 `key queue full`。排队时不预扣额度，轮到请求时再检查权限与剩余额度；前面的请求耗尽额度后，后续请求可能被拒绝。请求体上限 64 MiB；普通同步请求在入队准备阶段读取并校验请求体，持久化任务入队前先将请求体写入磁盘。
 
-`GET /admin/queue` 返回 `capacity`、`active` 和按位置排序的 `waiting`。每项只包含 key ID、备注名称、持久化任务 ID（若有）、请求路由与排队/开始时间，不包含 Token、提示词或图片。管理面板的“任务队列”页会在可见时每 5 秒读取一次这个本地快照；该请求不进入生成队列，也不会刷新官方额度。普通同步等待请求在服务进程重启后消失，持久化任务从磁盘恢复。
+`GET /admin/queue` 返回 `capacity`、`max_concurrency`、`active_list`、`active`（保留与旧版兼容的首个活跃项，无活跃请求时为 `null`）和按位置排序的 `waiting`。每项只包含 key ID、备注名称、当前分配的 `account_id`/`account_name`、持久化任务 ID（若有）、请求路由与排队/开始时间，不包含 Token、提示词或图片。管理面板的“任务队列”页会在可见时每 5 秒读取一次这个本地快照；该请求不进入生成队列，也不会刷新官方额度。普通同步等待请求在服务进程重启后消失，持久化任务从磁盘恢复。
 
 每个账号的官方订阅独立缓存 5 分钟，可用 `PROXY_QUOTA_TTL` 设为 1 分钟至 1 小时。缓存期内各请求只使用对应账号的本地预计余额；单账号刷新失败后 30 秒内不会反复请求官方，池模式会继续尝试其他可用账号。管理接口的额度网络请求在生成 FIFO 之外执行，单次请求最多并发查询 4 个账号；发布结果前校验期间的扣费及账号变更，避免旧快照覆盖本地扣费。首次查询时若某账号已有刷新在进行且尚无缓存，其他账号可用时汇总中的 `account_errors` 会列出该账号；所有账号均不可用时返回 502，可稍后重试。管理员可查看 `snapshot_age_seconds`，或调用刷新接口；因此 `GET /admin/quota` 和 `GET /user/subscription` 不保证实时反映官方变化。
 

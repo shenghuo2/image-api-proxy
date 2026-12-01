@@ -17,22 +17,12 @@ type adminQuotaRefresh struct {
 	err       error
 }
 
-// adminQuotas fetches upstream balances outside the generation FIFO. The returned
-// release function keeps the FIFO held only while the caller constructs its view.
+// adminQuotas fetches upstream balances outside the generation queue using quotaMu.
 func (h *ManagedHandler) adminQuotas(r *http.Request, accountID string, force bool) (map[string]*quotaSnapshot, func(), error) {
-	enter := func() (func(), error) {
-		return h.enter(r.Context(), "", r.Method+" "+r.URL.Path, -1)
-	}
-	release, err := enter()
-	if err != nil {
+	if err := r.Context().Err(); err != nil {
 		return nil, nil, err
 	}
-	handedOff := false
-	defer func() {
-		if !handedOff && release != nil {
-			release()
-		}
-	}()
+	release := func() {}
 	accounts := h.accounts.snapshot()
 	results := make(map[string]*quotaSnapshot)
 	var refreshes []*adminQuotaRefresh
@@ -47,7 +37,11 @@ func (h *ManagedHandler) adminQuotas(r *http.Request, accountID string, force bo
 			results[account.ID] = &quotaSnapshot{LocalBudgetOnly: true, UnknownBalance: true, Official: upstreamQuota{Active: true, Tier: 3}, Refreshed: now}
 			continue
 		}
+		h.quotaMu.Lock()
 		previous := h.quotas[account.ID]
+		lastAttempt := h.lastQuotaAttempt[account.ID]
+		epoch := h.quotaEpoch
+		h.quotaMu.Unlock()
 		ttl := h.quotaTTL
 		attemptFloor := floor
 		if force {
@@ -57,16 +51,16 @@ func (h *ManagedHandler) adminQuotas(r *http.Request, accountID string, force bo
 			attemptFloor = planaStaleFloor
 		}
 		if previous != nil && now.Sub(previous.Refreshed) < ttl {
-			results[account.ID] = previous
+			results[account.ID] = cloneQuotaSnapshot(previous)
 			continue
 		}
 		if _, fetching := h.adminQuotaFetching.Load(account.ID); fetching {
-			results[account.ID] = previous
+			results[account.ID] = cloneQuotaSnapshot(previous)
 			continue
 		}
-		if now.Sub(h.lastQuotaAttempt[account.ID]) < attemptFloor {
+		if now.Sub(lastAttempt) < attemptFloor {
 			if account.provider() == providerPlana && previous != nil {
-				results[account.ID] = previous
+				results[account.ID] = cloneQuotaSnapshot(previous)
 			}
 			continue
 		}
@@ -75,12 +69,13 @@ func (h *ManagedHandler) adminQuotas(r *http.Request, accountID string, force bo
 			continue
 		}
 		h.adminQuotaFetching.Store(account.ID, now)
+		h.quotaMu.Lock()
 		h.lastQuotaAttempt[account.ID] = now
-		refreshes = append(refreshes, &adminQuotaRefresh{account: account, token: token, previous: previous, epoch: h.quotaEpoch, started: now})
+		h.quotaMu.Unlock()
+		refreshes = append(refreshes, &adminQuotaRefresh{account: account, token: token, previous: previous, epoch: epoch, started: now})
 	}
 	if len(refreshes) == 0 {
 		h.projectAdminQuotas(results)
-		handedOff = true
 		return results, release, nil
 	}
 	defer func() {
@@ -88,8 +83,6 @@ func (h *ManagedHandler) adminQuotas(r *http.Request, accountID string, force bo
 			h.adminQuotaFetching.CompareAndDelete(refresh.account.ID, refresh.started)
 		}
 	}()
-	release()
-	release = nil
 
 	var workers sync.WaitGroup
 	limit := make(chan struct{}, 4)
@@ -113,17 +106,19 @@ func (h *ManagedHandler) adminQuotas(r *http.Request, accountID string, force bo
 		}(refresh)
 	}
 	workers.Wait()
-	release, err = enter()
-	if err != nil {
+	if err := r.Context().Err(); err != nil {
 		return nil, nil, err
 	}
 	// Cached pointers collected before the fetch may have been replaced meanwhile.
+	h.quotaMu.Lock()
 	for id, previous := range results {
+		latest := h.quotas[id]
 		// Cold official accounts may have no snapshot; relay placeholders stay local.
-		if previous == nil || !previous.LocalBudgetOnly || h.quotas[id] != nil {
-			results[id] = h.quotas[id]
+		if previous == nil || !previous.LocalBudgetOnly || latest != nil {
+			results[id] = cloneQuotaSnapshot(latest)
 		}
 	}
+	h.quotaMu.Unlock()
 	for _, refresh := range refreshes {
 		id := refresh.account.ID
 		account, ok := h.accounts.find(id)
@@ -131,9 +126,13 @@ func (h *ManagedHandler) adminQuotas(r *http.Request, accountID string, force bo
 			delete(results, id)
 			continue
 		}
-		if refresh.epoch != h.quotaEpoch || h.quotas[id] != refresh.previous {
+		h.quotaMu.Lock()
+		latest := h.quotas[id]
+		epochNow := h.quotaEpoch
+		h.quotaMu.Unlock()
+		if refresh.epoch != epochNow || latest != refresh.previous {
 			// Never undo a reservation or a newer official snapshot with an old read.
-			results[id] = h.quotas[id]
+			results[id] = cloneQuotaSnapshot(latest)
 			continue
 		}
 		if refresh.err == nil {
@@ -145,7 +144,6 @@ func (h *ManagedHandler) adminQuotas(r *http.Request, accountID string, force bo
 		}
 	}
 	h.projectAdminQuotas(results)
-	handedOff = true
 	return results, release, nil
 }
 
@@ -157,9 +155,12 @@ func (h *ManagedHandler) projectAdminQuotas(results map[string]*quotaSnapshot) {
 			continue
 		}
 		if !q.LocalBudgetOnly && !q.UnknownBalance {
-			if _, err := h.predictQuota(id, q, time.Now()); err != nil {
+			projected, err := h.predictQuota(id, q, time.Now())
+			if err != nil {
 				delete(results, id)
+				continue
 			}
+			results[id] = projected
 		}
 	}
 }
