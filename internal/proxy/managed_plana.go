@@ -337,8 +337,11 @@ func (h *ManagedHandler) fetchPlanaQuota(ctx context.Context, origin, token stri
 }
 
 func (h *ManagedHandler) publishPlanaQuota(accountID string, quota upstreamQuota, refreshed time.Time) *quotaSnapshot {
+	return h.publishPlanaQuotaWithTrigger(accountID, quota, refreshed, "poll")
+}
+
+func (h *ManagedHandler) publishPlanaQuotaWithTrigger(accountID string, quota upstreamQuota, refreshed time.Time, trigger string) *quotaSnapshot {
 	h.quotaMu.Lock()
-	defer h.quotaMu.Unlock()
 	if prev := h.quotas[accountID]; prev != nil && prev.Official.Plana != nil {
 		if quota.Plana == nil {
 			quota.Plana = &planaBalance{}
@@ -375,7 +378,18 @@ func (h *ManagedHandler) publishPlanaQuota(accountID string, quota upstreamQuota
 		Refreshed:       refreshed,
 	}
 	h.quotas[accountID] = snapshot
-	return cloneQuotaSnapshot(snapshot)
+	res := cloneQuotaSnapshot(snapshot)
+	bal := clonePlanaBalance(snapshot.Official.Plana)
+	h.quotaMu.Unlock()
+
+	if h.planaPoints != nil {
+		accountName := accountID
+		if account, ok := h.accounts.find(accountID); ok && account.Name != "" {
+			accountName = account.Name
+		}
+		h.planaPoints.recordSnapshot(accountID, accountName, trigger, bal, refreshed)
+	}
+	return res
 }
 
 func (h *ManagedHandler) markPlanaQuotaStale(accountID string) {

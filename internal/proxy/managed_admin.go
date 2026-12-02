@@ -170,6 +170,18 @@ func (h *ManagedHandler) serveAdmin(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.URL.Path == "/admin/logs" || r.URL.Path == "/admin/logs/stats":
 		h.serveAdminLogs(w, r)
+	case r.URL.Path == "/admin/plana/points" && r.Method == http.MethodGet:
+		h.serveAdminPlanaPoints(w, r)
+	case r.URL.Path == "/admin/plana/points" && r.Method == http.MethodDelete:
+		if r.URL.RawQuery != "" {
+			http.Error(w, "invalid plana points delete query", http.StatusBadRequest)
+			return
+		}
+		if err := h.planaPoints.clear(); err != nil {
+			http.Error(w, "plana points history unavailable", http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
 	case r.URL.Path == "/admin/usage/hours" && r.Method == http.MethodGet:
 		h.serveUsageHours(w, r)
 	case r.URL.Path == "/admin/images" || r.URL.Path == "/admin/images/stats" || strings.HasPrefix(r.URL.Path, "/admin/images/"):

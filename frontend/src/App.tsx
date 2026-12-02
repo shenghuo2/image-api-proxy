@@ -11,6 +11,7 @@ import { QueuePage } from './QueuePage'
 import { ArchivePage } from './ArchivePage'
 import { LogsPage } from './LogsPage'
 import { UsageHeatmap } from './UsageHeatmap'
+import { PlanaPointsPanel } from './PlanaPointsPanel'
 import { NumberInput } from './NumberInput'
 import { useAutoRefresh } from './useAutoRefresh'
 import { DataState, type ResourceState } from './DataState'
@@ -474,9 +475,10 @@ function KeysPage({ params, updateParams, keys, onCreate, onEdit, onReconcile, o
   </>
 }
 
-function UsagePage({ keys, adminKey }: { keys: ClientKey[]; adminKey: string }) {
+function UsagePage({ keys, accounts, adminKey, onAuthFailure }: { keys: ClientKey[]; accounts: Account[]; adminKey: string; onAuthFailure: () => void }) {
   const [metric, setMetric] = useState<'formula' | 'generations' | 'anlas' | 'fixed' | 'purchased' | 'opus'>('formula')
   const [includeRevoked, setIncludeRevoked] = useState(true)
+  const hasPlana = accounts.some((account) => account.provider === 'plana')
   const visible = keys.filter((key) => includeRevoked || !key.revoked).sort((a, b) => b.formula_anlas - a.formula_anlas)
   const totalGenerations = keys.reduce((sum, key) => sum + key.successful_generations, 0)
   const totalImages = keys.reduce((sum, key) => sum + key.successful_images, 0)
@@ -496,6 +498,7 @@ function UsagePage({ keys, adminKey }: { keys: ClientKey[]; adminKey: string }) 
         {!visible.length && <div className="empty-state">暂无密钥用量</div>}
       </div>
     </section>
+    {hasPlana && <PlanaPointsPanel adminKey={adminKey} accounts={accounts} onAuthFailure={onAuthFailure} />}
   </>
 }
 
@@ -899,7 +902,7 @@ export function App() {
         {view === 'queue' && <QueuePage adminKey={adminKey} keys={keys} onAuthFailure={logout} />}
         {view === 'accounts' && <DataState label="账号" state={dataStates.accounts} onRetry={() => void load(adminKey, false, ['accounts'])}><AccountsPage accounts={accounts} keys={keys} quota={quota} busy={busy || !dataStates.keys.ready} onCreate={() => setDialog({ type: 'account-create' })} onEdit={(account) => setDialog({ type: 'account-edit', account })} onDelete={(account) => setDialog({ type: 'account-delete', account })} onRefresh={(account) => void refreshAccount(account)} /></DataState>}
         {view === 'keys' && <DataState label="密钥" state={dataStates.keys} onRetry={() => void load(adminKey, false, ['keys'])}><KeysPage params={params} updateParams={updateParams} keys={keys} onCreate={startCreateKey} onEdit={(key) => setDialog({ type: 'edit', key })} onReconcile={(key) => setDialog({ type: 'reconcile', key })} onRevoke={(key) => setDialog({ type: 'revoke', key })} onReveal={(key) => void reveal(key)} onRotate={(key) => setDialog({ type: 'rotate', key })} /></DataState>}
-        {view === 'usage' && <DataState label="用量统计" state={dataStates.keys} onRetry={() => void load(adminKey, false, ['keys'])}><UsagePage keys={keys} adminKey={adminKey} /></DataState>}
+        {view === 'usage' && <DataState label="用量统计" state={dataStates.keys} onRetry={() => void load(adminKey, false, ['keys'])}><UsagePage keys={keys} accounts={accounts} adminKey={adminKey} onAuthFailure={logout} /></DataState>}
         {view === 'archive' && showArchive && <ArchivePage params={params} updateParams={updateParams} adminKey={adminKey} keys={keys} onStatsChange={setArchiveStats} />}
         {view === 'logs' && <LogsPage params={params} updateParams={updateParams} adminKey={adminKey} keys={keys} accounts={accounts} onAuthFailure={logout} />}
         {view === 'settings' && <DataState label="配置" state={dataStates.settings} onRetry={() => void load(adminKey, false, ['settings'])}><SettingsPage settings={settings} busy={busy} onChange={(changes) => void changeSettings(changes)} onSaveAdminPath={changeAdminPath} onConfirmChargePending={() => { setError(null); setDialog({ type: 'charge-pending' }) }} /></DataState>}

@@ -223,10 +223,68 @@ export interface RequestLog {
   key_fixed_remaining: number
   key_purchased_remaining: number
   key_opus_remaining: number
+  plana_points_before?: number
+  plana_header_points?: number
+  plana_wallet_yuan?: number
+  plana_price_yuan?: number
 }
 
 export interface RequestLogList { items: RequestLog[]; next_cursor?: string }
 export interface RequestLogStats { enabled: boolean; bytes: number; max_bytes: number; retention_days: number; files: number; failures: number; last_error: string }
+
+export interface PlanaPointsRecord {
+  id: string
+  recorded_at: string
+  account_id: string
+  account_name: string
+  trigger: string
+  points_before?: number
+  points_after: number
+  points_delta: number
+  wallet_before?: number
+  wallet_after?: number
+  wallet_delta?: number
+  generations_since: number
+  images_since: number
+  opus_since: number
+  anlas_since: number
+  formula_since: number
+  last_key_name?: string
+  last_route?: string
+  last_model?: string
+  last_request_id?: string
+  last_header_points?: number
+  last_price_yuan?: number
+}
+
+export interface PlanaPointsSummary {
+  total_records: number
+  increase_count: number
+  decrease_count: number
+  unchanged_count: number
+  baseline_count: number
+  total_increase_points: number
+  total_decrease_points: number
+  net_delta_points: number
+  avg_increase_points: number
+  min_increase_points?: number
+  max_increase_points?: number
+  avg_decrease_points: number
+  total_generations_observed: number
+  total_images_observed: number
+  total_opus_observed: number
+  total_anlas_observed: number
+  total_wallet_delta_yuan: number
+  idle_increase_count: number
+  idle_increase_points: number
+  latest_points?: number
+  latest_recorded_at?: string
+}
+
+export interface PlanaPointsHistory {
+  summary: PlanaPointsSummary
+  items: PlanaPointsRecord[]
+}
 
 export interface ArchiveImage {
   id: string
@@ -314,6 +372,8 @@ export const api = {
   logs: (key: string, params: URLSearchParams) => request<RequestLogList>(key, `/admin/logs?${params}`),
   logStats: (key: string) => request<RequestLogStats>(key, '/admin/logs/stats'),
   clearLogs: (key: string) => request<void>(key, '/admin/logs', 'DELETE'),
+  planaPoints: (key: string, params: URLSearchParams) => request<PlanaPointsHistory>(key, `/admin/plana/points?${params}`),
+  clearPlanaPoints: (key: string) => request<void>(key, '/admin/plana/points', 'DELETE'),
   accounts: (key: string) => request<Account[]>(key, '/admin/accounts'),
   createAccount: (key: string, input: AccountInput) => request<Account>(key, '/admin/accounts', 'POST', input),
   updateAccount: (key: string, id: string, input: AccountInput) => request<Account>(key, `/admin/accounts/${id}`, 'PUT', input),

@@ -81,6 +81,17 @@ function LogDetails({ entry, onClose }: { entry: RequestLog; onClose: () => void
         ['预算处理', billingNames[entry.billing_state] || entry.billing_state],
         ['预留 / 公式参考', `${entry.reserved_anlas} 点 + ${entry.reserved_opus} 次 Opus / ${entry.formula_anlas} 点`],
         ['请求时 key 剩余额度', `订阅 ${remaining(entry.key_fixed_remaining)} / 购入 ${remaining(entry.key_purchased_remaining)} / Opus ${remaining(entry.key_opus_remaining)}`],
+        ...(entry.plana_points_before !== undefined || entry.plana_header_points !== undefined || entry.plana_wallet_yuan !== undefined || entry.plana_price_yuan !== undefined
+          ? [[
+              'Plana 上游账务',
+              [
+                entry.plana_points_before !== undefined ? `请求前点数 ${entry.plana_points_before}` : '',
+                entry.plana_header_points !== undefined ? `响应头点数 ${entry.plana_header_points}` : '',
+                entry.plana_price_yuan !== undefined ? `单价 ¥${entry.plana_price_yuan.toFixed(2)}` : '',
+                entry.plana_wallet_yuan !== undefined ? `钱包 ¥${entry.plana_wallet_yuan.toFixed(2)}` : '',
+              ].filter(Boolean).join(' · '),
+            ] as [string, string]]
+          : []),
       ],
     },
   ]

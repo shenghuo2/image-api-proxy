@@ -137,7 +137,11 @@ func (h *ManagedHandler) adminQuotas(r *http.Request, accountID string, force bo
 		}
 		if refresh.err == nil {
 			if account.provider() == providerPlana {
-				results[id] = h.publishPlanaQuota(id, refresh.quota, refresh.refreshed)
+				trigger := "poll"
+				if force {
+					trigger = "manual"
+				}
+				results[id] = h.publishPlanaQuotaWithTrigger(id, refresh.quota, refresh.refreshed, trigger)
 			} else if q, publishErr := h.publishQuota(id, refresh.token, refresh.quota, refresh.refreshed); publishErr == nil {
 				results[id] = q
 			}

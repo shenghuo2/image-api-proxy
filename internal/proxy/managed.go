@@ -37,34 +37,43 @@ type ManagedConfig struct {
 }
 
 type ManagedHandler struct {
-	adminHash          [sha256.Size]byte
-	adminOrigin        string
-	store              *keyStore
-	accounts           *accountStore
-	vault              keyVault
-	settings           *settingsStore
-	jobs               *jobStore
-	db                 *stateDB
-	archive            *archiveManager
-	logs               *requestLogStore
-	trustedProxies     []*net.IPNet
-	jobStaging         chan struct{}
-	queueMu            sync.Mutex
-	quotaMu            sync.Mutex
-	queueSize          int
-	draining           bool
-	waiting            []*ticket
-	active             []*ticket
-	client             *http.Client
-	transport          http.RoundTripper
-	imageURL           *url.URL
-	image              *httputil.ReverseProxy
-	quotaTTL           time.Duration
-	quotas             map[string]*quotaSnapshot
-	lastQuotaAttempt   map[string]time.Time
-	adminQuotaFetching sync.Map // account ID -> refresh start time; cleanup also runs on cancellation
-	quotaEpoch         uint64
-	poolCursor         int
+	adminHash            [sha256.Size]byte
+	adminOrigin          string
+	store                *keyStore
+	accounts             *accountStore
+	vault                keyVault
+	settings             *settingsStore
+	jobs                 *jobStore
+	db                   *stateDB
+	archive              *archiveManager
+	logs                 *requestLogStore
+	trustedProxies       []*net.IPNet
+	jobStaging           chan struct{}
+	queueMu              sync.Mutex
+	quotaMu              sync.Mutex
+	queueSize            int
+	draining             bool
+	waiting              []*ticket
+	active               []*ticket
+	client               *http.Client
+	transport            http.RoundTripper
+	imageURL             *url.URL
+	image                *httputil.ReverseProxy
+	quotaTTL             time.Duration
+	quotas               map[string]*quotaSnapshot
+	lastQuotaAttempt     map[string]time.Time
+	adminQuotaFetching   sync.Map // account ID -> refresh start time; cleanup also runs on cancellation
+	quotaEpoch           uint64
+	poolCursor           int
+	planaPoints          *planaPointsStore
+	planaRefreshMu       sync.Mutex
+	planaRefreshDebounce time.Duration
+	planaRefreshTimers   map[string]*time.Timer
+	planaRefreshInFlight map[string]bool
+	planaRefreshPending  map[string]bool
+	planaRefreshStopped  bool
+	bgCtx                context.Context
+	bgCancel             context.CancelFunc
 }
 
 func (h *ManagedHandler) AdminUIPath() string {
@@ -160,27 +169,35 @@ func NewManaged(cfg ManagedConfig) (*ManagedHandler, error) {
 		t.MaxIdleConnsPerHost = 32
 		transport = t
 	}
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 	h := &ManagedHandler{
-		adminHash:        sha256.Sum256([]byte(cfg.AdminKey)),
-		adminOrigin:      cfg.AdminOrigin,
-		store:            store,
-		accounts:         accounts,
-		vault:            vault,
-		settings:         settings,
-		jobs:             jobs,
-		db:               db,
-		archive:          archive,
-		logs:             newRequestLogStore(cfg.StatePath, settings),
-		trustedProxies:   trusted,
-		jobStaging:       make(chan struct{}, 4),
-		queueSize:        cfg.QueueSize,
-		client:           &http.Client{Transport: transport, Timeout: 25 * time.Second},
-		transport:        transport,
-		imageURL:         imageURL,
-		image:            newReverseProxy(imageURL, "/image", transport),
-		quotaTTL:         cfg.QuotaTTL,
-		quotas:           make(map[string]*quotaSnapshot),
-		lastQuotaAttempt: make(map[string]time.Time),
+		adminHash:            sha256.Sum256([]byte(cfg.AdminKey)),
+		adminOrigin:          cfg.AdminOrigin,
+		store:                store,
+		accounts:             accounts,
+		vault:                vault,
+		settings:             settings,
+		jobs:                 jobs,
+		db:                   db,
+		archive:              archive,
+		logs:                 newRequestLogStore(cfg.StatePath, settings),
+		trustedProxies:       trusted,
+		jobStaging:           make(chan struct{}, 4),
+		queueSize:            cfg.QueueSize,
+		client:               &http.Client{Transport: transport, Timeout: 25 * time.Second},
+		transport:            transport,
+		imageURL:             imageURL,
+		image:                newReverseProxy(imageURL, "/image", transport),
+		quotaTTL:             cfg.QuotaTTL,
+		quotas:               make(map[string]*quotaSnapshot),
+		lastQuotaAttempt:     make(map[string]time.Time),
+		planaPoints:          openPlanaPointsStore(cfg.StatePath),
+		planaRefreshDebounce: defaultPlanaRefreshDelay,
+		planaRefreshTimers:   make(map[string]*time.Timer),
+		planaRefreshInFlight: make(map[string]bool),
+		planaRefreshPending:  make(map[string]bool),
+		bgCtx:                bgCtx,
+		bgCancel:             bgCancel,
 	}
 	if err := h.restoreJobs(); err != nil {
 		return nil, fmt.Errorf("restore jobs: %w", err)
@@ -207,7 +224,7 @@ func (h *ManagedHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if r.URL.EscapedPath() != r.URL.Path || (r.URL.RawQuery != "" && r.URL.Path != "/admin/images" && r.URL.Path != "/admin/images/ips" && r.URL.Path != "/admin/images/overview" && r.URL.Path != "/admin/usage/hours" && r.URL.Path != "/admin/logs" && !(r.URL.Path == "/admin/keys" && r.Method == http.MethodGet)) {
+	if r.URL.EscapedPath() != r.URL.Path || (r.URL.RawQuery != "" && r.URL.Path != "/admin/images" && r.URL.Path != "/admin/images/ips" && r.URL.Path != "/admin/images/overview" && r.URL.Path != "/admin/usage/hours" && r.URL.Path != "/admin/logs" && r.URL.Path != "/admin/plana/points" && !(r.URL.Path == "/admin/keys" && r.Method == http.MethodGet)) {
 		http.Error(w, "unsupported request target", http.StatusBadRequest)
 		return
 	}
@@ -388,7 +405,11 @@ func (h *ManagedHandler) currentQuota(ctx context.Context, accountID string, for
 			h.quotaMu.Unlock()
 			return res, nil
 		}
-		return h.publishPlanaQuota(accountID, quota, time.Now()), nil
+		trigger := "request"
+		if force {
+			trigger = "manual"
+		}
+		return h.publishPlanaQuotaWithTrigger(accountID, quota, time.Now(), trigger), nil
 	}
 
 	h.quotaMu.Lock()
@@ -1020,6 +1041,8 @@ func (h *ManagedHandler) executePreparedJob(w http.ResponseWriter, r *http.Reque
 	}
 	imageProxy := h.image
 	upstreamHost := h.imageURL.Host
+	var planaRespHeaders *planaBalance
+	var planaPointsBefore *float64
 	if selectedAccount.isRelay() {
 		origin, err := parseUpstream(selectedAccount.Origin)
 		if err != nil {
@@ -1028,9 +1051,13 @@ func (h *ManagedHandler) executePreparedJob(w http.ResponseWriter, r *http.Reque
 		}
 		imageProxy = newReverseProxy(origin, "/image", h.transport)
 		if selectedAccount.provider() == providerPlana {
+			planaPointsBefore = h.cachedPlanaPoints(selectedAccount.ID)
 			baseModify := imageProxy.ModifyResponse
 			accountID := selectedAccount.ID
 			imageProxy.ModifyResponse = func(response *http.Response) error {
+				hb := parsePlanaHeaders(response.Header)
+				planaRespHeaders = clonePlanaBalance(hb)
+				trace.planaHeaders(planaPointsBefore, hb)
 				h.applyPlanaResponseBalance(accountID, response.Header)
 				if response.StatusCode >= 200 && response.StatusCode < 300 {
 					h.markPlanaQuotaStale(accountID)
@@ -1238,6 +1265,14 @@ func (h *ManagedHandler) executePreparedJob(w http.ResponseWriter, r *http.Reque
 		if saveErr := h.db.recordGeneration(time.Now(), cost.Samples); saveErr != nil {
 			slog.Warn("generation activity unavailable", "error", saveErr)
 		}
+	}
+	if err == nil && !refund && tracked.status >= 200 && tracked.status < 300 && selectedAccount.provider() == providerPlana {
+		reqID := ""
+		if trace != nil {
+			reqID = trace.entry.RequestID
+		}
+		h.planaPoints.noteGeneration(selectedAccount.ID, int64(cost.Samples), hold.Opus, hold.Fixed+hold.Purchased, cost.FormulaAnlas, current.Name, selected.path, cost.Model, reqID, planaRespHeaders)
+		h.schedulePlanaPointsRefresh(selectedAccount.ID)
 	}
 }
 

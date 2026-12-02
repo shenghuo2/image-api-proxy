@@ -96,6 +96,8 @@ curl -H "Authorization: Bearer $ADMIN_KEY" -H 'Content-Type: application/json' \
 | `GET /admin/logs` | 查询生成和图片工具请求日志，支持过滤和游标分页 |
 | `GET /admin/logs/stats` | 查看日志空间、保留策略与写入/清理失败情况 |
 | `DELETE /admin/logs` | 清空请求日志，不接受过滤参数，不改变用量统计 |
+| `GET /admin/plana/points` | 查询 Plana 中转站上游点数变化流水与汇总统计（增长/减少次数、总量、均值、净变化及关联生成数） |
+| `DELETE /admin/plana/points` | 清空 Plana 上游点数变化流水记录，不影响本地密钥用量统计 |
 | `PUT /admin/settings` | 部分更新设置，例如 `{"archive_enabled":true,"archive_retention_days":-1,"archive_max_bytes":21474836480}` 或 `{"admin_ui_path":"/private/console"}` |
 | `GET /admin/images` | 按 `key_id`、重复的 `ip` 或 `exclude_ip`、`from`、`to`、`page` 筛选归档；固定每页 24 张 |
 | `GET /admin/images/stats` | 返回图片数、占用字节、待处理数、失败次数和最近错误 |
@@ -165,7 +167,9 @@ curl -H "Authorization: Bearer $CLIENT_KEY" "$BASE/user/subscription"
 
 日志不保存认证头、实际 key/Token、提示词、图片或完整请求/成功响应；只截取最多 4 KiB 的错误信息，再脱敏并限制为约 2 KiB。文件位于 `PROXY_STATE_PATH` 对应的 `.logs/` 目录，以 0600 权限保存 JSONL，目录权限为 0700。日志故障不阻止生成或改变计费，管理员可在日志统计中查看故障原因；重启后继续读取历史，未完成的最后一行不会作为日志展示。
 
-`GET /admin/logs` 支持 `key_id`、`account_id`（实际账号）、`route`、HTTP `status`、`errors_only=true`、`q`（错误/模型/请求 ID/任务 ID）、`from`/`to`（RFC3339 时间）、`limit`（1–200，默认 50）和 `before`（上一页返回的 `next_cursor`）。返回 `{ "items": [...], "next_cursor": "..." }`，按记录写入顺序从新到旧；没有下一页时省略游标。HTTP 200 的流内错误使用 `stream_error_code` 单独标记，`errors_only` 会包含它及未确认结果。管理面板“请求日志”支持查询、查看/复制详情、导出当前页和清空；仅最新页在未打开详情时每 5 秒自动刷新。
+`GET /admin/logs` 支持 `key_id`、`account_id`（实际账号）、`route`、HTTP `status`、`errors_only=true`、`q`（错误/模型/请求 ID/任务 ID）、`from`/`to`（RFC3339 时间）、`limit`（1–200，默认 50）和 `before`（上一页返回的 `next_cursor`）。返回 `{ "items": [...], "next_cursor": "..." }`，按记录写入顺序从新到旧；没有下一页时省略游标。HTTP 200 的流内错误使用 `stream_error_code` 单独标记，`errors_only` 会包含它及未确认结果。当请求走 Plana 中转站且上游返回账务头或已缓存订阅点数时，日志条目还会附带可选的 `plana_points_before`、`plana_header_points`、`plana_wallet_yuan` 与 `plana_price_yuan` 字段供排查对齐。管理面板“请求日志”支持查询、查看/复制详情、导出当前页和清空；仅最新页在未打开详情时每 5 秒自动刷新。
+
+`GET /admin/plana/points` 支持可选查询参数 `account_id`、`direction`（`all` | `increase` | `decrease` | `changed`）、`from`/`to`（RFC3339 时间）和 `limit`（1–2000，默认 200），返回 `{ "summary": { ... }, "items": [...] }`；数据持久化于 `PROXY_STATE_PATH` 同目录的 `.plana-points.jsonl`（权限 `0600`，最多保留最近 5000 条，不改动 SQLite 结构）。每次 Plana 生成成功并在 2 秒防抖后后台采样 `/user/subscription`，或面板轮询/手动刷新取得最新点数变化时，会自动追加一条变化记录并关联期间生成次数、张数、Opus、本地预算与最近请求；`DELETE /admin/plana/points` 可清空该流水记录。
 
 ```bash
 curl -X PUT "$BASE/admin/settings" \

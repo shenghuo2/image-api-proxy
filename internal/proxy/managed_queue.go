@@ -337,6 +337,7 @@ func (h *ManagedHandler) finish(t *ticket) {
 
 // BeginDrain lets active requests finish and leaves durable waiters on disk.
 func (h *ManagedHandler) BeginDrain() {
+	h.stopPlanaRefresh()
 	if h.logs != nil {
 		h.logs.once.Do(func() { close(h.logs.stop) })
 	}

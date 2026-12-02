@@ -55,6 +55,10 @@ type requestLog struct {
 	KeyFixedRemaining int64     `json:"key_fixed_remaining"`
 	KeyPaidRemaining  int64     `json:"key_purchased_remaining"`
 	KeyOpusRemaining  int64     `json:"key_opus_remaining"`
+	PlanaPointsBefore *float64  `json:"plana_points_before,omitempty"`
+	PlanaHeaderPoints *float64  `json:"plana_header_points,omitempty"`
+	PlanaWalletYuan   *float64  `json:"plana_wallet_yuan,omitempty"`
+	PlanaPriceYuan    *float64  `json:"plana_price_yuan,omitempty"`
 }
 
 type requestTraceKey struct{}
@@ -236,6 +240,31 @@ func (trace *requestTrace) selected(account upstreamAccount, host, provider, tok
 	trace.entry.UpstreamHost, trace.entry.Provider = host, provider
 	trace.entry.ReservedAnlas, trace.entry.ReservedOpus, trace.entry.FormulaAnlas = hold.Fixed+hold.Purchased, hold.Opus, cost.FormulaAnlas
 	trace.secrets = append(trace.secrets, token)
+}
+
+func (trace *requestTrace) planaHeaders(pointsBefore *float64, hb *planaBalance) {
+	if trace == nil {
+		return
+	}
+	if pointsBefore != nil {
+		v := roundPoints(*pointsBefore)
+		trace.entry.PlanaPointsBefore = &v
+	}
+	if hb == nil {
+		return
+	}
+	if hb.Points != nil {
+		v := roundPoints(*hb.Points)
+		trace.entry.PlanaHeaderPoints = &v
+	}
+	if hb.WalletYuan != nil {
+		v := roundYuan(*hb.WalletYuan)
+		trace.entry.PlanaWalletYuan = &v
+	}
+	if hb.LastPriceYuan != nil {
+		v := roundYuan(*hb.LastPriceYuan)
+		trace.entry.PlanaPriceYuan = &v
+	}
 }
 
 func (trace *requestTrace) settlement(tracked *statusWriter, generated, refund, uncertain, charge, interrupted bool) {
