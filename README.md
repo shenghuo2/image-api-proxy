@@ -33,7 +33,7 @@
 
 ### Docker / VPS（推荐）
 
-本分支当前测试版为 **v0.1.6-relay-compat-test-1**，镜像标签为 `shenghuo2/novelai-api-proxy:v0.1.6-relay-compat-test-1`。新增 Plana / New API 中转站多并发调度与逐密钥并发上限控制，并包含请求日志 Opus 展示与边界计费修复。升级前请阅读 [版本记录](CHANGELOG.md#v016-relay-compat-test-1)。
+本分支当前测试版为 **v0.1.6-relay-compat-test-2**，镜像标签为 `shenghuo2/novelai-api-proxy:v0.1.6-relay-compat-test-2`。新增 Plana 上游点数波动统计、生图后防抖自动采样与请求日志账务记录，并包含中转站多并发调度与逐密钥并发上限控制。升级前请阅读 [版本记录](CHANGELOG.md#v016-relay-compat-test-2)。
 
 按 [Docker 部署教程](docs/USAGE.md) 安装并启动。教程包含 Docker Compose、单容器、持久化存储、HTTPS 反向代理及升级说明。
 

@@ -27,18 +27,18 @@ docker run -d --name novelai-api-proxy --restart unless-stopped \
   -e PROXY_STATE_PATH=/data/keys.json \
   -v novelai-proxy-data:/data \
   -p 127.0.0.1:8787:8787 \
-  shenghuo2/novelai-api-proxy:v0.1.6-relay-compat-test-1
+  shenghuo2/novelai-api-proxy:v0.1.6-relay-compat-test-2
 ```
 
 ## 访问与升级
 
-本分支的兼容中转站镜像使用 `vX.Y.Z-relay-compat` 标签，与对应主线版本保持一致；后续正式修订与测试版标签（如当前预览/测试版 `v0.1.6-relay-compat-test-1`）均随特性分支独立发布。当前测试版为 `v0.1.6-relay-compat-test-1`，新增 **Plana / New API 中转站多并发调度**、逐密钥并发上限控制与多项队列/日志/计费边界修复。
+本分支的兼容中转站镜像使用 `vX.Y.Z-relay-compat` 标签，与对应主线版本保持一致；后续正式修订与测试版标签（如当前预览/测试版 `v0.1.6-relay-compat-test-2`）均随特性分支独立发布。当前测试版为 `v0.1.6-relay-compat-test-2`，在 **Plana / New API 中转站多并发调度**基础上新增 **Plana 上游点数波动统计、生图后防抖采样与请求日志账务记录**。
 
-镜像使用标签 `shenghuo2/novelai-api-proxy:v0.1.6-relay-compat-test-1`，支持 `linux/amd64` 和 `linux/arm64`。需要局域网访问时，将 `-p` 中的 `127.0.0.1` 换成主机局域网 IP，并相应修改 `PROXY_BIND_ADDR`；公网访问应通过 HTTPS 反向代理。
+镜像使用标签 `shenghuo2/novelai-api-proxy:v0.1.6-relay-compat-test-2`，支持 `linux/amd64` 和 `linux/arm64`。需要局域网访问时，将 `-p` 中的 `127.0.0.1` 换成主机局域网 IP，并相应修改 `PROXY_BIND_ADDR`；公网访问应通过 HTTPS 反向代理。
 
-从 `v0.1.6-relay-compat-5` / `v0.1.6-relay-compat-6` 升级到 `v0.1.6-relay-compat-test-1` 不新增数据库结构变更（保持结构版本 4）；从 `v0.1.6-relay-compat-4` 及更早版本升级时，**请注意为已绑定 Plana 中转站的既有密钥开启“Opus 免费配额（张数）”，否则其免费尺寸请求将被拒绝**。
+从 `v0.1.6-relay-compat-5` / `v0.1.6-relay-compat-6` / `v0.1.6-relay-compat-test-1` 升级到 `v0.1.6-relay-compat-test-2` 不新增数据库结构变更（保持结构版本 4）；从 `v0.1.6-relay-compat-4` 及更早版本升级时，**请注意为已绑定 Plana 中转站的既有密钥开启“Opus 免费配额（张数）”，否则其免费尺寸请求将被拒绝**。
 
-更新内容见 [版本记录](../CHANGELOG.md#v016-relay-compat-test-1)。从 `v0.1.5-relay-compat-3` 升级时，SQLite 结构版本由 3 升至 4，启动时自动添加图库索引；**升级前备份整个 `/data` 卷**。回退旧镜像须恢复升级前备份，不能直接使用升级后的数据库。
+更新内容见 [版本记录](../CHANGELOG.md#v016-relay-compat-test-2)。从 `v0.1.5-relay-compat-3` 升级时，SQLite 结构版本由 3 升至 4，启动时自动添加图库索引；**升级前备份整个 `/data` 卷**。回退旧镜像须恢复升级前备份，不能直接使用升级后的数据库。
 
 升级时继续挂载同一个 `/data` 卷；Compose 部署执行 `docker compose up -d --build`。`docker run` 部署请将镜像标签改为新版并重新创建容器，保留原数据卷。
 
@@ -70,7 +70,7 @@ Compose 默认仅映射到主机 `127.0.0.1:8787`，以非 root 身份和只读�
 
 在“添加账号”可选择 **Plana 中转站**（例如 `https://nai.sora214.top`，原生支持文生图、图生图、重绘、V5 超分和 Vibe 编码，并自动查询上游点数与钱包余额展示在面板中，但不阻断本地预算分配；已有 `New API 中转站` 账号也可在编辑页切换为 `Plana 中转站`）或 **New API 中转站**，填写中转站根地址和 Key，再勾选允许的 4.5 Full、4.5 Curated、5 Full、5 Curated 模型，并按需设置 **最大并发数**。地址为必填项，需填写你使用的中转站 HTTP(S) 根地址；输入框中的 `https://relay.example.com` 仅为格式示例。Key 仅加密保存在服务端。给不同设备分别签发本地密钥并绑定该账号，可在“用量统计”查看各设备的成功生成次数、图片张数和公式参考点数。对 **Plana 中转站** 签发的密钥拆分为两套配额：**Opus 免费配额（张数）**（≤1024×1024、≤28 steps、单张按张数扣减，未开启或用完直接拒绝免费尺寸请求；不支持按比例模式）与 **对标官方点数预算**（仅扣减大图、>28 步、多图、>4 张 Vibe、Director 参考、超分、Vibe 编码等官方需付点数的部分）；**New API 中转站** 仍全部按公式参考点数扣减本地预算。中转站的本地点数上限只控制代理本地预算，不代表上游钱包余额；流式请求使用 `/ai/generate-image-stream`，普通请求使用 `/ai/generate-image`。`New API 中转站` 的 4.5 Full 流式请求可能返回上游 402，代理会原样返回错误，不自动换路由。参考点数未扣除免费生成、试用或实际计费差异，不能视为真实扣费或剩余额度。
 
-v0.1.6-relay-compat-test-1 继续支持 Medium 作为 **5 Full** 的模型变体，沿用原有 5 Full 开关，已有账号无需新增配置。Medium 固定 14 步，文生图走中转站，重绘与图生图默认走备用官方账号，也可按下文设置原生中转路由；关闭 5 Full 时两种变体都会受限。客户端参数及参考点数见 [接入指南](../INTEGRATION.md#2-替换图片-api-基址)。
+v0.1.6-relay-compat-test-2 继续支持 Medium 作为 **5 Full** 的模型变体，沿用原有 5 Full 开关，已有账号无需新增配置。Medium 固定 14 步，文生图走中转站，重绘与图生图默认走备用官方账号，也可按下文设置原生中转路由；关闭 5 Full 时两种变体都会受限。接入 Plana 账号时，可在“用量统计”页查看 **Plana 上游点数波动统计**（含生图后防抖自动采样的增长/减少记录与 JSON/CSV 导出），在“请求日志 → 详情”查看请求前后 Plana 账务字段。客户端参数及参考点数见 [接入指南](../INTEGRATION.md#2-替换图片-api-基址)。
 
 在中转账号的添加或编辑页面可选择 **备用官方账号**，默认不设置。默认情况下，图生图、重绘、Enhance（包括 Max 放大重绘）、V5 扩散超分、Vibe 编码和导演工具会在转发前分流到该账号；参考图本身不会触发图生图分流。文生图使用中转站及已勾选的模型，包括付费尺寸；超过 28 steps 按下方补充开关决定。备用账号用量仍记在原设备的 key 下，并遵守该 key 的点数与 Opus 权限；如需免费尺寸的图生图，在密钥编辑页启用 **备用账号 Opus 配额**，按次数或比例分配。官方点数依旧按保守预留记账。备用账号停用时相应功能不可用，上游错误不会触发重发。变更备用账号前需关闭绑定 key 的 Opus 并核对其待处理 Opus，移除所有备用引用后才可删除该官方账号。
 

@@ -1,5 +1,15 @@
 # 版本记录
 
+## v0.1.6-relay-compat-test-2
+
+本版为测试发布版本，新增 **Plana 上游点数波动统计、生图后防抖自动采样与请求日志账务记录**，便于核对与跟踪 Plana 后端每次生成或后台周期引发的点数增减。
+
+- **Plana 上游点数变化流水与汇总统计**：以追加式 `.plana-points.jsonl` 持久化记录每次权威 `/user/subscription` 点数与钱包变化（不改动 SQLite 结构版本 4，最多保留最近 5000 条），自动关联期间代理生成次数、图片张数、Opus、本地预算及最近关联请求元数据。
+- **生图后 2 秒防抖后台采样**：Plana 账号每次 2xx 生成/超分/Vibe 响应后在后台 2 秒防抖窗口自动拉取最新 `/user/subscription`，即使无人打开管理面板也能逐次/逐批记录点数增长、减少与无生图期间的空闲涨幅。
+- **管理接口与面板展示**：新增 `GET /admin/plana/points` 与 `DELETE /admin/plana/points`；在“用量统计”页新增 **Plana 上游点数波动统计** 卡片与变化明细表，支持按账号/变化方向筛选、10 秒自动刷新、JSON/CSV 导出及清空。
+- **请求日志 Plana 上游账务**：`requestLog` 新增可选字段 `plana_points_before`、`plana_header_points`、`plana_wallet_yuan`、`plana_price_yuan` 并展示于“请求日志 → 详情”（上游 `X-Plana-*` 头仍会在返回下游客户端前剥离）。
+- 默认测试版镜像更新为 `shenghuo2/novelai-api-proxy:v0.1.6-relay-compat-test-2`，支持 `linux/amd64` 和 `linux/arm64`，无新增数据库结构变更（保持结构版本 4）。
+
 ## v0.1.6-relay-compat-test-1
 
 本版为测试发布版本，新增 **Plana / New API 中转站多并发调度** 与逐密钥并发上限控制，并补齐队列调度、日志展示与计费边界修复。
