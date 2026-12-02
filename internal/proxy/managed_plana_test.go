@@ -1090,3 +1090,119 @@ func TestPlanaNegativePointsHeaderIgnoredAndAutoRefreshes(t *testing.T) {
 		t.Fatal("expected PlanaStale=false after automatic /user/subscription refresh")
 	}
 }
+
+func TestPlanaSubscriptionReportsOpusTierDespiteExpiredFallback(t *testing.T) {
+	officialUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/user/subscription" {
+			jsonReply(w, http.StatusOK, map[string]any{
+				"active":            false,
+				"isGracePeriod":     false,
+				"tier":              0,
+				"trainingStepsLeft": map[string]any{"fixedTrainingStepsLeft": 0, "purchasedTrainingSteps": 5000},
+				"usage":             map[string]any{"percent": 0, "isNegative": true, "purchasedPercent": 0},
+			})
+			return
+		}
+		http.Error(w, "unexpected official call", http.StatusInternalServerError)
+	}))
+	defer officialUpstream.Close()
+
+	planaUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/user/subscription" {
+			jsonReply(w, http.StatusOK, map[string]any{
+				"active":            false,
+				"tier":              0,
+				"points":            684,
+				"trainingStepsLeft": map[string]any{"fixedTrainingStepsLeft": 684, "purchasedTrainingSteps": 0},
+				"usage":             map[string]any{"percent": 0, "isNegative": true, "purchasedPercent": 0},
+			})
+			return
+		}
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(archiveTestPNG(color.White))
+	}))
+	defer planaUpstream.Close()
+
+	h, err := NewManaged(ManagedConfig{
+		AdminKey:      testAdminKey,
+		NovelAIToken:  testNAIToken,
+		StatePath:     filepath.Join(t.TempDir(), "keys.json"),
+		ImageUpstream: officialUpstream.URL,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(h.BeginDrain)
+	server := httptest.NewServer(h)
+	defer server.Close()
+
+	planaID := doManaged(t, managedRequest(t, http.MethodPost, server.URL+"/admin/accounts", testAdminKey, map[string]any{
+		"name":                "Plana-With-Expired-Fallback",
+		"provider":            providerPlana,
+		"origin":              planaUpstream.URL,
+		"token":               "pk-plana-sub-opus-token-1234",
+		"enabled_models":      []string{"nai-diffusion-5-full"},
+		"fallback_account_id": defaultAccountID,
+	}), http.StatusCreated)["id"].(string)
+
+	// 1. Small Plana Opus quota (10 images < 87): must still report active=true, tier=3, and percent >= 5.
+	smallKey := doManaged(t, managedRequest(t, http.MethodPost, server.URL+"/admin/keys", testAdminKey, map[string]any{
+		"name":              "plana-small-opus",
+		"account_id":        planaID,
+		"allow_fixed_anlas": true,
+		"fixed_anlas_limit": 500,
+		"allow_opus":        true,
+		"opus_limit_images": 10,
+	}), http.StatusCreated)["key"].(string)
+	subSmall := doManaged(t, managedRequest(t, http.MethodGet, server.URL+"/user/subscription", smallKey, nil), http.StatusOK)
+	if subSmall["active"] != true || subSmall["tier"] != float64(3) || subSmall["isGracePeriod"] != false {
+		t.Fatalf("expected active Opus tier=3 for Plana key, got %v", subSmall)
+	}
+	usageSmall, ok := subSmall["usage"].(map[string]any)
+	if !ok || usageSmall["isNegative"] != false || usageSmall["percent"].(float64) < 5 {
+		t.Fatalf("expected usage percent >= 5 and isNegative=false for Plana small Opus key, got %v", subSmall["usage"])
+	}
+
+	// 2. Larger Plana Opus quota (300 images): scales proportionally above 5%.
+	largeKey := doManaged(t, managedRequest(t, http.MethodPost, server.URL+"/admin/keys", testAdminKey, map[string]any{
+		"name":              "plana-large-opus",
+		"account_id":        planaID,
+		"allow_fixed_anlas": true,
+		"fixed_anlas_limit": 500,
+		"allow_opus":        true,
+		"opus_limit_images": 300,
+	}), http.StatusCreated)["key"].(string)
+	subLarge := doManaged(t, managedRequest(t, http.MethodGet, server.URL+"/user/subscription", largeKey, nil), http.StatusOK)
+	usageLarge, ok := subLarge["usage"].(map[string]any)
+	if !ok || subLarge["tier"] != float64(3) || usageLarge["isNegative"] != false || usageLarge["percent"].(float64) < 17 || usageLarge["percent"].(float64) > 18 {
+		t.Fatalf("expected scaled ~17.34%% usage and tier=3 for 300 Plana Opus images, got %v", subLarge)
+	}
+
+	// 3. Disabled or exhausted Opus on Plana: must report tier=0 and usage=null.
+	noOpusKey := doManaged(t, managedRequest(t, http.MethodPost, server.URL+"/admin/keys", testAdminKey, map[string]any{
+		"name":              "plana-no-opus",
+		"account_id":        planaID,
+		"allow_fixed_anlas": true,
+		"fixed_anlas_limit": 500,
+		"allow_opus":        false,
+	}), http.StatusCreated)["key"].(string)
+	subNoOpus := doManaged(t, managedRequest(t, http.MethodGet, server.URL+"/user/subscription", noOpusKey, nil), http.StatusOK)
+	if subNoOpus["tier"] != float64(0) || subNoOpus["usage"] != nil {
+		t.Fatalf("expected tier=0 and nil usage when Plana key Opus is disabled, got %v", subNoOpus)
+	}
+
+	// 4. Pool key containing Plana + expired official account must still report active=true, tier=3, percent >= 5.
+	poolKey := doManaged(t, managedRequest(t, http.MethodPost, server.URL+"/admin/keys", testAdminKey, map[string]any{
+		"name":              "plana-pool-opus",
+		"account_id":        poolAccountID,
+		"allow_fixed_anlas": true,
+		"fixed_anlas_limit": 500,
+		"allow_opus":        true,
+		"opus_limit_images": 50,
+	}), http.StatusCreated)["key"].(string)
+	subPool := doManaged(t, managedRequest(t, http.MethodGet, server.URL+"/user/subscription", poolKey, nil), http.StatusOK)
+	usagePool, ok := subPool["usage"].(map[string]any)
+	if subPool["active"] != true || subPool["tier"] != float64(3) || !ok || usagePool["isNegative"] != false || usagePool["percent"].(float64) < 5 {
+		t.Fatalf("expected active Opus tier=3 and percent >= 5 for pool key with Plana, got %v", subPool)
+	}
+}

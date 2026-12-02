@@ -564,7 +564,7 @@ func (h *ManagedHandler) quotaForKey(ctx context.Context, k clientKey) (*quotaSn
 	}
 	if keyAccountID(k) != poolAccountID {
 		q, err := h.currentQuota(ctx, accounts[0].ID, false)
-		if err == nil && (q.LocalBudgetOnly || q.UnknownBalance) && k.AllowOpus {
+		if err == nil && !q.PlanaOpus && (q.LocalBudgetOnly || q.UnknownBalance) && k.AllowOpus {
 			for _, fallback := range h.opusAccountCandidates(k) {
 				if official, fallbackErr := h.currentQuota(ctx, fallback.ID, false); fallbackErr == nil {
 					combined := *official
@@ -798,6 +798,7 @@ func (h *ManagedHandler) serveSubscription(w http.ResponseWriter, r *http.Reques
 					balanceSource = "local_budget_upstream_plana"
 				}
 			}
+			opusRem := h.opusRemainingForSubscription(latest)
 			allocation := h.proxyAllocationView(latest)
 			w.Header().Set("X-Proxy-Allocated-Anlas", strconv.FormatInt(allocatedAnlas(latest), 10))
 			w.Header().Set("X-Proxy-Remaining-Anlas", strconv.FormatInt(remaining(latest), 10))
@@ -806,15 +807,30 @@ func (h *ManagedHandler) serveSubscription(w http.ResponseWriter, r *http.Reques
 				opusAllocatedHeader = opusEffectiveLimit(latest)
 			}
 			w.Header().Set("X-Proxy-Opus-Allocated-Images", strconv.FormatInt(opusAllocatedHeader, 10))
-			w.Header().Set("X-Proxy-Opus-Remaining-Images", strconv.FormatInt(displayRemaining(h.opusRemainingForSubscription(latest)), 10))
+			w.Header().Set("X-Proxy-Opus-Remaining-Images", strconv.FormatInt(displayRemaining(opusRem), 10))
+			active := q.Official.Active
+			grace := q.Official.Grace
+			tier := q.Official.Tier
+			if q.PlanaOpus {
+				if latest.AllowOpus && opusRem != 0 {
+					active = true
+					grace = false
+					tier = 3
+				} else if h.keyTargetsPlanaAccount(latest) {
+					// A Plana-bound key without remaining Opus quota must not advertise Opus tier.
+					active = true
+					grace = false
+					tier = 0
+				}
+			}
 			jsonReply(w, http.StatusOK, map[string]any{
-				"active": q.Official.Active, "isGracePeriod": q.Official.Grace,
-				"tier": q.Official.Tier,
+				"active": active, "isGracePeriod": grace,
+				"tier": tier,
 				"trainingStepsLeft": map[string]int64{
 					"fixedTrainingStepsLeft": fixed,
 					"purchasedTrainingSteps": purchased,
 				},
-				"usage":            projectedUsage(q, h.opusRemainingForSubscription(latest)),
+				"usage":            projectedUsage(q, opusRem),
 				"balance_source":   balanceSource,
 				"allocated_anlas":  allocatedAnlas(latest),
 				"proxy_allocation": allocation,
@@ -1293,20 +1309,22 @@ func projectedUsage(q *quotaSnapshot, opusImages int64) json.RawMessage {
 	if opusImages == 0 {
 		return nil
 	}
-	if len(q.Official.Usage) == 0 {
-		if q.PlanaOpus {
-			value := float64(100)
-			if opusImages > 0 {
-				value = min(value, float64(opusImages)*100/opusFullImages)
-			}
-			data, err := json.Marshal(map[string]any{
-				"percent":    value,
-				"isNegative": false,
-			})
-			if err == nil {
-				return data
-			}
+	if q.PlanaOpus && (len(q.Official.Usage) == 0 || !q.Official.OpusKnown || (!q.Official.Active && !q.Official.Grace) || q.Official.Tier < 3 || q.Official.OpusNegative || q.projectedOpusPercent() < 5) {
+		value := float64(100)
+		if opusImages > 0 && opusImages != math.MaxInt64 {
+			// Keep synthesized Plana V5 usage >= 5% while images remain so clients treat free sizes as 0 Anlas.
+			value = max(5, min(value, float64(opusImages)*100/opusFullImages))
 		}
+		data, err := json.Marshal(map[string]any{
+			"percent":    value,
+			"isNegative": false,
+		})
+		if err == nil {
+			return data
+		}
+		return nil
+	}
+	if len(q.Official.Usage) == 0 {
 		return nil
 	}
 	var usage map[string]json.RawMessage
