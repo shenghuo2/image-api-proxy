@@ -1,5 +1,13 @@
 # 版本记录
 
+## v0.1.6-relay-compat-test-3
+
+本版为测试发布版本，修复 **Plana 中转站** 下游 `/user/subscription` 未按 Opus 会员（`active: true, tier: 3`）下发的问题。
+
+- 修复绑定了过期官方备用账号（或上游返回 `tier: 0`/`active: false`）的 **Plana 中转站** 密钥（及包含 Plana 的账号池）在 `GET /user/subscription` 响应中被误覆盖为 `active: false, tier: 0, usage.isNegative: true` 导致客户端按纯点数划销算价的问题。
+- 当 Plana 密钥拥有可用 Opus 免费张数（`allow_opus: true` 且剩余张数不为 `0`）时，`/user/subscription` 稳定下发 `active: true, isGracePeriod: false, tier: 3` 与合成 `usage`（`isNegative: false`，剩余张数 `> 0` 时百分比不低于 `5%`，兼容 `Plana-App` 与 `plana-agent` 免费尺寸判定）；关闭或耗尽时下发 `tier: 0, usage: null`。
+- 默认测试版镜像更新为 `shenghuo2/novelai-api-proxy:v0.1.6-relay-compat-test-3`，支持 `linux/amd64` 和 `linux/arm64`，无新增数据库结构变更（保持结构版本 4）。
+
 ## v0.1.6-relay-compat-test-2
 
 本版为测试发布版本，新增 **Plana 上游点数波动统计、生图后防抖自动采样与请求日志账务记录**，便于核对与跟踪 Plana 后端每次生成或后台周期引发的点数增减。
